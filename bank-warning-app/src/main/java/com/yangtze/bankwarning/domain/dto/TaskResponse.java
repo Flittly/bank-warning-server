@@ -6,6 +6,7 @@ import java.time.LocalDateTime;
 
 public record TaskResponse(
     @JsonProperty("id") Long id,
+    @JsonProperty("group_id") Long groupId,
     @JsonProperty("task_id") String taskId,
     @JsonProperty("task_name") String taskName,
     @JsonProperty("bank_ids") Object bankIds,
@@ -19,7 +20,7 @@ public record TaskResponse(
     public static TaskResponse from(TaskPO po) {
         if (po == null) return null;
         return new TaskResponse(
-            po.getId(), po.getTaskId(), po.getTaskName(),
+            po.getId(), po.getGroupId(), po.getTaskId(), po.getTaskName(),
             JsonUtil.parse(po.getBankIds()), po.getDescription(), po.getStatus(),
             po.getRunStartedAt(), po.getRunCompletedAt(),
             po.getCreatedAt(), po.getUpdatedAt()
