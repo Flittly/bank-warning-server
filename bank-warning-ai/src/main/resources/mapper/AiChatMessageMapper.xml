@@ -10,21 +10,30 @@
         <result column="context_text" property="contextText"/>
         <result column="user_id" property="userId"/>
         <result column="created_at" property="createdAt"/>
+        <result column="duration_ms" property="durationMs"/>
+        <result column="feedback" property="feedback"/>
     </resultMap>
 
     <select id="selectBySessionId" resultMap="MessageResultMap">
-        SELECT id, session_id, role, content, context_text, user_id, created_at
+        SELECT id, session_id, role, content, context_text, user_id, created_at, duration_ms, feedback
         FROM ai_chat_messages
         WHERE session_id = #{sessionId}
           AND (user_id = #{userId} OR #{userId, jdbcType=BIGINT} IS NULL)
-        ORDER BY created_at ASC
+        ORDER BY created_at ASC, id ASC
     </select>
 
     <insert id="insert" parameterType="com.yangtze.bankwarning.ai.domain.po.AiChatMessagePO"
             useGeneratedKeys="true" keyProperty="id">
-        INSERT INTO ai_chat_messages (session_id, role, content, context_text, user_id)
-        VALUES (#{sessionId}, #{role}, #{content}, #{contextText}, #{userId})
+        INSERT INTO ai_chat_messages (session_id, role, content, context_text, user_id, duration_ms, feedback)
+        VALUES (#{sessionId}, #{role}, #{content}, #{contextText}, #{userId}, #{durationMs}, #{feedback})
     </insert>
+
+    <update id="updateFeedback">
+        UPDATE ai_chat_messages
+        SET feedback = #{feedback}
+        WHERE id = #{id}
+          AND (user_id = #{userId} OR #{userId, jdbcType=BIGINT} IS NULL)
+    </update>
 
     <delete id="deleteBySessionId">
         DELETE FROM ai_chat_messages

@@ -13,6 +13,7 @@ import com.yangtze.bankwarning.ai.service.TaskContextService;
 import com.yangtze.bankwarning.ai.service.VisualizationService;
 import com.yangtze.bankwarning.ai.service.WeatherService;
 import com.yangtze.bankwarning.ai.tool.KnowledgeQueryTool;
+import com.yangtze.bankwarning.ai.middleware.ChatUsageMiddleware;
 import com.yangtze.bankwarning.ai.tool.PdfTools;
 import com.yangtze.bankwarning.ai.tool.RiskDataTools;
 import com.yangtze.bankwarning.ai.tool.TaskLookupTools;
@@ -349,6 +350,7 @@ public class AgentScopeConfig {
                 .toolkit(reportToolkit)
                 .skillRepositories(agentSkillRepositories)
                 .middleware(chatTraceMiddleware)
+                .middleware(new ChatUsageMiddleware())
                 .maxIters(15)
                 .memory(MemoryConfig.builder()
                         .flushTrigger(MemoryConfig.FlushTrigger.throttled(java.time.Duration.ofMinutes(5)))

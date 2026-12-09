@@ -145,6 +145,12 @@ app:
 
   # AI 智能体模块配置
   ai:
+    # 账号级共享额度，通过 Redis 同步。分类、Agent 和证据审核共同使用每日 Token 预算。
+    chat:
+      requests-per-minute: ${AI_CHAT_REQUESTS_PER_MINUTE:20}
+      concurrent-turns: ${AI_CHAT_CONCURRENT_TURNS:2}
+      daily-tokens: ${AI_CHAT_DAILY_TOKENS:300000}
+      max-question-length: ${AI_CHAT_MAX_QUESTION_LENGTH:8000}
     # 知识库检索（RAG 阶段 1 收口 / 阶段 2 公共可见性 + 留痕）：参数集中外置，全部可用 RAG_* 环境变量覆盖。
     # 阶段 2 需先手动执行 migration/V16__rag_phase2_public_and_traces.sql（加 is_public 列），
     # 未执行时可临时设 public-knowledge-enabled=false 让代码不引用该列。

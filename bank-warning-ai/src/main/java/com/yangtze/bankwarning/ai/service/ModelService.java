@@ -2,6 +2,7 @@ package com.yangtze.bankwarning.ai.service;
 
 import com.yangtze.bankwarning.ai.domain.po.AiModelPO;
 import com.yangtze.bankwarning.ai.mapper.AiModelMapper;
+import com.yangtze.bankwarning.ai.middleware.ChatUsageMiddleware;
 import io.agentscope.core.model.Model;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
 import io.agentscope.harness.agent.HarnessAgent;
@@ -91,6 +92,7 @@ public class ModelService {
                     .workspace(wsPath)
                     .abstractFilesystem(new io.agentscope.harness.agent.filesystem.local.LocalFilesystem(wsPath))
                     .toolkit(template.getToolkit())
+                    .middleware(new ChatUsageMiddleware())
                     .skillRepositories(template.getSkillRepositories())
                     .maxIters(15)
                     .memory(MemoryConfig.builder()

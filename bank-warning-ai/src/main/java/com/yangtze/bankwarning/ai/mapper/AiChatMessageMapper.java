@@ -10,5 +10,6 @@ import java.util.List;
 public interface AiChatMessageMapper {
     List<AiChatMessagePO> selectBySessionId(@Param("sessionId") String sessionId, @Param("userId") Long userId);
     int insert(AiChatMessagePO po);
+    int updateFeedback(@Param("id") Long id, @Param("feedback") String feedback, @Param("userId") Long userId);
     int deleteBySessionId(@Param("sessionId") String sessionId, @Param("userId") Long userId);
 }

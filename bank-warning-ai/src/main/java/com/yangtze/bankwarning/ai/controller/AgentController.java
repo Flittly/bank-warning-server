@@ -4,7 +4,10 @@ import com.yangtze.bankwarning.ai.config.RagProperties;
 import com.yangtze.bankwarning.ai.context.AiCaller;
 import com.yangtze.bankwarning.ai.middleware.ReasoningTraceMiddleware;
 import com.yangtze.bankwarning.ai.security.SkillPathGuard;
+import com.yangtze.bankwarning.ai.service.ChatBudget;
 import com.yangtze.bankwarning.ai.service.ChatEvidence;
+import com.yangtze.bankwarning.ai.service.ChatPolicyModel;
+import com.yangtze.bankwarning.ai.service.ChatScope;
 import com.yangtze.bankwarning.ai.service.ModelService;
 import com.yangtze.bankwarning.ai.service.TaskContextService;
 import com.yangtze.bankwarning.ai.workflow.PlanProgress;
@@ -33,15 +36,16 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
-import reactor.core.Disposable;
-import reactor.core.publisher.Flux;
+import reactor.core.Disposables;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -60,10 +64,15 @@ public class AgentController {
     private final ReasoningTraceMiddleware traceMiddleware;
     private final TaskContextService taskContextService;
     private final RagProperties ragProperties;
+    private final ChatBudget chatBudget;
+    private final ChatScope chatScope;
+    private final ChatPolicyModel chatPolicy;
     private final com.fasterxml.jackson.databind.ObjectMapper objectMapper; // 注入 AgentScopeConfig 里那个（Jackson 2）
 
     @Value("${app.ai.visualization.output-dir:visualization/output}")
     private String outputDir;
+    @Value("${app.ai.chat.max-question-length:8000}")
+    private int maxQuestionLength = 8000;
 
     public AgentController(
             @Qualifier("chatAgent") HarnessAgent defaultChatAgent,
@@ -72,7 +81,8 @@ public class AgentController {
             TaskContextService taskContextService,
             @Qualifier("chatTraceMiddleware") ReasoningTraceMiddleware traceMiddleware,
             RagProperties ragProperties,
-            com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper,
+            ChatBudget chatBudget, ChatScope chatScope, ChatPolicyModel chatPolicy) {
         this.defaultChatAgent = defaultChatAgent;
         this.modelService = modelService;
         this.reportWorkflow = reportWorkflow;
@@ -80,6 +90,9 @@ public class AgentController {
         this.taskContextService = taskContextService;
         this.ragProperties = ragProperties;
         this.objectMapper = objectMapper;
+        this.chatBudget = chatBudget;
+        this.chatScope = chatScope;
+        this.chatPolicy = chatPolicy;
     }
 
     /**
@@ -159,20 +172,21 @@ public class AgentController {
      */
     @PostMapping("/chat")
     public Map<String, Object> chat(@RequestBody Map<String, Object> body) {
-        ChatRequest req = prepare(body);
-        String rawText = req.agent()
-                .call(List.of(new UserMessage("user", req.prompt())), req.ctx())
-                .map(this::extractText)
-                .defaultIfEmpty("")
-                .flatMap(text -> review(req, text))
-                .block();
+        return runChat(body, SecurityUtils.getDataScope(), SecurityUtils.getCurrentUserId(),
+                new ChatStreamState(), null).block();
+    }
 
+    private Map<String, Object> reply(ChatRequest req, ChatEvidence.Review review, String turnId) {
         List<Map<String, String>> updatedReports = new ArrayList<>();
-        String chatReply = rewriteReports(rawText, req.reportFiles(), req.hasReports(), updatedReports);
+        String chatReply = review.reportReady()
+                ? rewriteReports(review.text(), req.reportFiles(), req.hasReports(), updatedReports)
+                : review.text();
 
         Map<String, Object> result = new HashMap<>();
         result.put("success", true);
         result.put("data", chatReply);
+        result.put("traceId", turnId);
+        result.put("status", review.status());
         if (!updatedReports.isEmpty()) {
             result.put("updatedReports", updatedReports);
         }
@@ -182,43 +196,91 @@ public class AgentController {
         return result;
     }
 
+    private static Map<String, Object> notice(String status, String text, String turnId) {
+        return payload("success", true, "data", text, "status", status, "traceId", turnId);
+    }
+
+    private Mono<Map<String, Object>> runChat(Map<String, Object> body, SecurityUtils.DataScope scope, Long userId,
+                                              ChatStreamState st, SseEmitter emitter) {
+        Object raw = body.get("question");
+        if (!(raw instanceof String question) || question.isBlank() || question.length() > maxQuestionLength) {
+            return Mono.just(notice("invalid-question", "请输入有效的问题，最多 " + maxQuestionLength + " 字。", null));
+        }
+        return Mono.using(() -> chatBudget.open(userId), turn ->
+                Mono.defer(() -> routeChat(body, scope, question.strip(), turn, st, emitter))
+                        .timeout(Duration.ofMillis(ragProperties.sseTimeoutMs))
+                        .onErrorResume(ChatBudget.Rejected.class, error ->
+                                Mono.just(notice(error.code(), error.getMessage(), turn.id())))
+                        .doFinally(signal -> log.info("[chat-turn] traceId={}, route={}, status={}, chargedTokens={}, signal={}",
+                                turn.id(), st.route, st.status, turn.chargedTokens(), signal)),
+                ChatBudget.Turn::close)
+                .doOnNext(result -> st.status = String.valueOf(result.get("status")))
+                .onErrorResume(ChatBudget.Rejected.class, error -> Mono.just(notice(error.code(), error.getMessage(), null)))
+                .onErrorResume(java.util.concurrent.TimeoutException.class,
+                        error -> Mono.just(notice("chat-timeout", "本次问答处理超时，请稍后重试。", null)))
+                .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    private Mono<Map<String, Object>> routeChat(Map<String, Object> body, SecurityUtils.DataScope scope, String question,
+                                                ChatBudget.Turn turn, ChatStreamState st, SseEmitter emitter) {
+        String direct = chatScope.directReply(question);
+        if (direct != null) {
+            st.route = "DIRECT";
+            return Mono.just(notice("direct", direct, turn.id()));
+        }
+        AiCaller caller = AiCaller.of(scope);
+        Object mapSelection = body.getOrDefault("mapObjects", body.get("mapObject"));
+        var maps = taskContextService.resolveMapReferences(mapSelection, caller);
+        String tasks = taskContextService.describeForPrompt(asStringList(body.get("taskIds")), caller);
+        String sessionId = body.get("sessionId") instanceof String id ? id : null;
+        String context = maps.prompt() + tasks + (asStringList(body.get("reportIds")).isEmpty() ? "" : "\n附有报告待处理。");
+        return chatScope.classify(question, context, sessionId, turn).flatMap(decision -> {
+            st.route = decision.route().name();
+            if (!decision.allowed()) {
+                return Mono.just(notice("scope-" + decision.route().name().toLowerCase(java.util.Locale.ROOT),
+                        decision.reply(), turn.id()));
+            }
+            ChatRequest req = prepare(body, scope, caller, turn, maps, tasks, decision.question(), sessionId);
+            var message = List.<Msg>of(new UserMessage("user", req.prompt()));
+            Mono<String> draft = emitter == null
+                    ? req.agent().call(message, req.ctx()).map(this::extractText).defaultIfEmpty("")
+                    : req.agent().streamEvents(message, req.ctx()).doOnNext(event -> onStreamEvent(event, emitter, st))
+                            .then(Mono.fromSupplier(() -> {
+                                String text = extractText(st.result);
+                                return text.isBlank() ? st.text.toString() : text;
+                            }));
+            return draft.flatMap(text -> req.evidence().review(chatPolicy, req.agent().getModel(), decision.general(),
+                            req.prompt(), text, turn))
+                    .map(review -> {
+                        Map<String, Object> response = reply(req, review, turn.id());
+                        if (review.published()) turn.remember(sessionId, decision.question(), String.valueOf(response.get("data")));
+                        return response;
+                    });
+        });
+    }
+
     /**
      * 组装一次对话所需的全部前置状态：Agent、RuntimeContext、完整 prompt、报告文件清单。
      *
      * <p>流式与非流式**共用这一份**：两条链路只有"怎么消费 agent 输出"不同，
      * 喂进去的东西必须一模一样，否则同一个问题在两条链路上会得到不同答案。
      */
-    @SuppressWarnings("unchecked")
-    private ChatRequest prepare(Map<String, Object> body) {
-        String question = (String) body.get("question");
-        String sessionId = (String) body.get("sessionId");
-        String modelKey = (String) body.getOrDefault("model", "");
-        List<String> skills = (List<String>) body.get("skills");
-        List<String> reportIds = (List<String>) body.get("reportIds");
-        // 用户从结果页把任务拖进对话时，前端发的是 taskIds（不是任务名）。
-        // 这里必须把它解析成「名称 + task_id + 状态」拼进 prompt：模型手里所有工具都只认
-        // task_id，拿不到就会编一个，最后变成一句查无此任务的「未查询到」。
-        // （历史上这个字段被整体忽略了，前端发了也没人读，见 AgentController 的旧实现。）
-        List<String> taskIds = asStringList(body.get("taskIds"));
+    private ChatRequest prepare(Map<String, Object> body, SecurityUtils.DataScope scope, AiCaller caller,
+                                ChatBudget.Turn turn, TaskContextService.MapReferences maps, String taskBlock,
+                                String question, String sessionId) {
+        String modelKey = body.get("model") instanceof String key ? key : "";
+        List<String> skills = asStringList(body.get("skills"));
+        List<String> reportIds = asStringList(body.get("reportIds"));
         HarnessAgent agent = modelService.getOrCreateAgent(modelKey, defaultChatAgent);
         if (agent == null) agent = defaultChatAgent;
 
-        // 身份必须**在这里**取：prepare() 还在 Tomcat 请求线程上，SecurityContext 有效。
-        // 工具调用跑在模型 ReAct 循环自己的执行线程上，那里 ThreadLocal 是空的 ——
-        // 早先工具层直接读 SecurityContext，读到的 null 被当成「管理员」，于是普通用户
-        // 能搜到别人的任务。现在把身份打包成 AiCaller 放进 RuntimeContext，
-        // 由框架按类型注入到工具方法里（无 @ToolParam ⇒ 不进 Schema、模型改不了）。
-        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
-        AiCaller caller = AiCaller.of(scope);
-        Object mapSelection = body.getOrDefault("mapObjects", body.get("mapObject"));
-        TaskContextService.MapReferences mapReferences = mapSelection == null ? null
-                : taskContextService.resolveMapReferences(mapSelection, caller);
-        ChatEvidence evidence = mapReferences == null ? new ChatEvidence() : new ChatEvidence(mapReferences.objects());
+        ChatEvidence evidence = new ChatEvidence(turn.id(), maps.objects());
         RuntimeContext ctx = RuntimeContext.builder()
                 .sessionId(sessionId)
                 .userId(scope.userId() == null ? null : String.valueOf(scope.userId()))
                 .put(AiCaller.class, caller)
                 .put(ChatEvidence.class, evidence)
+                .put(ChatBudget.Turn.class, turn)
                 .build();
         if (!caller.isAuthenticated()) {
             // 不阻断整轮对话（可能只是鉴权配置问题），但工具层会一律拒绝取数，
@@ -226,13 +288,9 @@ public class AgentController {
             log.warn("[chat] 未取到登录身份，本轮工具将全部拒绝取数: sessionId={}", sessionId);
         }
 
-        StringBuilder prompt = new StringBuilder();
-        if (mapReferences != null) {
-            prompt.append(mapReferences.prompt());
-        }
+        StringBuilder prompt = new StringBuilder(maps.prompt());
 
         // 锁定任务放最前面：它最短、优先级最高，放在报告全文后面会被淹掉
-        String taskBlock = taskContextService.describeForPrompt(taskIds, caller);
         if (!taskBlock.isEmpty()) {
             prompt.append(taskBlock).append('\n');
         }
@@ -285,12 +343,8 @@ public class AgentController {
         prompt.append(ChatEvidence.GUIDANCE).append('\n');
         prompt.append("用户问题：").append(question);
 
-        return new ChatRequest(agent, ctx, sessionId, question, prompt.toString(), evidence,
+        return new ChatRequest(agent, ctx, prompt.toString(), evidence,
                 reportFiles, rejectedReports, hasReports);
-    }
-
-    private Mono<String> review(ChatRequest req, String text) {
-        return req.evidence().review(req.agent().getModel(), req.question(), req.prompt(), text);
     }
 
     /**
@@ -326,36 +380,9 @@ public class AgentController {
         response.setHeader("X-Accel-Buffering", "no");
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
 
-        ChatRequest req;
-        try {
-            req = prepare(body);
-        } catch (Exception e) {
-            log.error("[chat-stream] 准备阶段失败: {}", e.getMessage(), e);
-            sendSse(emitter, "error", payload("message", String.valueOf(e.getMessage())));
-            emitter.complete();
-            return emitter;
-        }
-
         ChatStreamState st = new ChatStreamState();
-        sendSse(emitter, "start", payload("sessionId", req.sessionId()));
-
-        Flux<AgentEvent> events = req.agent().streamEvents(
-                List.of(new UserMessage("user", req.prompt())), req.ctx());
-        Disposable sub = events.doOnNext(event -> onStreamEvent(event, emitter, st))
-                .then(Mono.defer(() -> {
-                    String answer = extractText(st.result);
-                    return review(req, answer.isBlank() ? st.text.toString() : answer);
-                }))
-                .subscribe(
-                        answer -> {
-                            finishStream(req, emitter, st, answer);
-                            emitter.complete();
-                        },
-                        err -> {
-                            log.error("[chat-stream] 流式失败: {}", err.getMessage(), err);
-                            sendSse(emitter, "error", payload("message", String.valueOf(err.getMessage())));
-                            emitter.complete();
-                        });
+        sendSse(emitter, "start", payload("sessionId", body.get("sessionId")));
+        var sub = Disposables.swap();
         // 客户端断开 / 超时 → 取消订阅，让 agent 那一路停下来，别白烧 token
         emitter.onCompletion(sub::dispose);
         emitter.onTimeout(() -> {
@@ -363,6 +390,17 @@ public class AgentController {
             emitter.complete();
         });
         emitter.onError(e -> sub.dispose());
+        sub.update(runChat(body, SecurityUtils.getDataScope(), SecurityUtils.getCurrentUserId(), st, emitter)
+                .subscribe(result -> {
+                    result.put("thinking", st.thinking.toString());
+                    result.put("durationMs", Math.max(0L, System.currentTimeMillis() - st.startedAtMs));
+                    sendSse(emitter, "done", result);
+                    emitter.complete();
+                }, err -> {
+                    log.error("[chat-stream] 流式失败: {}", err.getClass().getSimpleName());
+                    sendSse(emitter, "error", payload("message", "本轮问答发生异常，请稍后重试。"));
+                    emitter.complete();
+                }));
         return emitter;
     }
 
@@ -407,24 +445,6 @@ public class AgentController {
         }
     }
 
-    /**
-     * 已审核正文使用与同步接口相同的报告改写逻辑，最后发 {@code done} 帧。
-     */
-    private void finishStream(ChatRequest req, SseEmitter emitter, ChatStreamState st, String rawText) {
-        List<Map<String, String>> updatedReports = new ArrayList<>();
-        String chatReply = rewriteReports(rawText, req.reportFiles(), req.hasReports(), updatedReports);
-
-        Map<String, Object> done = new LinkedHashMap<>();
-        done.put("success", true);
-        done.put("data", chatReply);
-        done.put("thinking", st.thinking.toString());
-        if (!updatedReports.isEmpty()) done.put("updatedReports", updatedReports);
-        if (!req.rejectedReports().isEmpty()) done.put("rejectedReports", req.rejectedReports());
-        if (sendSse(emitter, "done", done)) {
-            log.info("[chat-stream] 完成: 正文 {} 字 / 思考 {} 字 / {} 轮",
-                    chatReply.length(), st.thinking.length(), st.round);
-        }
-    }
 
     /**
      * 解析 AI 回复里的 {@code <!--REPORT-->} 分隔符并回写报告文件。
@@ -488,13 +508,15 @@ public class AgentController {
     }
 
     /** 一次对话的完整前置状态（流式/非流式共用）。 */
-    private record ChatRequest(HarnessAgent agent, RuntimeContext ctx, String sessionId, String question,
-                               String prompt, ChatEvidence evidence, List<File> reportFiles,
+    private record ChatRequest(HarnessAgent agent, RuntimeContext ctx, String prompt, ChatEvidence evidence, List<File> reportFiles,
                                List<String> rejectedReports, boolean hasReports) {
     }
 
     /** 流式过程中的累计态（跨事件可变，故用普通类而非 record）。 */
     private static final class ChatStreamState {
+        final long startedAtMs = System.currentTimeMillis();
+        volatile String route = "NONE";
+        volatile String status = "interrupted";
         final StringBuilder text = new StringBuilder();
         final StringBuilder thinking = new StringBuilder();
         final Map<String, StringBuilder> toolArgs = new LinkedHashMap<>();

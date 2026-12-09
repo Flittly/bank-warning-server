@@ -1,5 +1,6 @@
 package com.yangtze.bankwarning.ai.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yangtze.bankwarning.ai.context.AiCaller;
 import com.yangtze.bankwarning.ai.tool.KnowledgeQueryTool;
 import io.agentscope.core.agent.RuntimeContext;
@@ -20,6 +21,7 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class ChatEvidenceTest {
+    private final ChatPolicyModel policy = new ChatPolicyModel(new ObjectMapper());
     @Test
     void realToolkitInjectsEvidenceAndSharesTraceAndBudget() {
         KnowledgeService knowledge = mock(KnowledgeService.class);
@@ -49,14 +51,14 @@ class ChatEvidenceTest {
         assertEquals(source, turn.risk("task/section", "任务 A · 断面 B", "等级 4"));
         turn.risk("other", "断面 C", "等级 2");
 
-        Model model = reviewModel("PASS");
-        String answer = turn.review(model, "什么等级？", "", "断面 B 的存储等级为 4。[R1]").block();
+        Model model = reviewModel("{\"status\":\"PASS\"}");
+        String answer = review(turn, model, false, "断面 B 的存储等级为 4。[R1]").text();
         assertNotNull(answer);
         assertTrue(answer.contains("- [R1] 任务 A · 断面 B"));
         assertFalse(answer.contains("断面 C"));
 
         Model unused = mock(Model.class);
-        assertFalse(turn.review(unused, "什么等级？", "", "见 [R9]").block().contains("[R9]"));
+        assertEquals("unknown-citation", review(turn, unused, false, "见 [R9]").status());
         verifyNoInteractions(unused);
     }
 
@@ -64,11 +66,35 @@ class ChatEvidenceTest {
     void failsClosedOnNegativeVerdictAndSkipsReviewForOrdinaryReplies() {
         ChatEvidence turn = new ChatEvidence();
         String draft = "这段岸坡冲刷超过 0.2 米就一定是高风险。";
-        assertFalse(turn.review(reviewModel("FAIL"), "怎么判定？", "", draft).block().contains(draft));
+        assertEquals("insufficient-evidence", review(turn, reviewModel("{\"status\":\"PASS\"}"), false, draft).status());
+        assertEquals("insufficient-evidence", review(turn, reviewModel("{\"status\":\"FAIL\"}"), false, draft).status());
+        assertEquals("insufficient-evidence", review(turn, reviewModel("{\"status\":\"CLEAR\"}"), true,
+                "该断面在此次评估中的风险等级是 4 级。").status());
+        assertEquals("review-unavailable", review(turn, reviewModel("PASS。"), false, draft).status());
 
         Model unused = mock(Model.class);
-        assertEquals("你好。", turn.review(unused, "你好", "", "你好。").block());
+        assertEquals("冲积平原可由河流沉积物长期堆积形成。", review(turn, unused, true,
+                "冲积平原可由河流沉积物长期堆积形成。").text());
         verifyNoInteractions(unused);
+    }
+
+    @Test
+    void generalRouteStillAuditsUnexpectedSpecificClaimsAndPartialReviewCannotWriteAReport() {
+        ChatEvidence evidence = new ChatEvidence();
+        evidence.risk("t/s", "任务 T · 断面 S", "等级 4");
+        String draft = "该断面风险等级为 4。[R1]\n<!--REPORT-->\n它一定需要抢险。";
+        var reviewed = review(evidence, reviewModel("{\"status\":\"PARTIAL\",\"approvedLines\":[1]}"), true, draft);
+        assertTrue(reviewed.text().contains("风险等级为 4"));
+        assertFalse(reviewed.text().contains("需要抢险"));
+        assertFalse(reviewed.reportReady());
+        assertEquals("review-invalid", review(evidence, reviewModel(
+                "{\"status\":\"PARTIAL\",\"approvedLines\":[3]}"), true, draft).status());
+    }
+
+    private ChatEvidence.Review review(ChatEvidence evidence, Model model, boolean general, String answer) {
+        ChatBudget.Turn turn = mock(ChatBudget.Turn.class);
+        when(turn.reserve(anyLong())).thenReturn(mock(ChatBudget.Reservation.class));
+        return evidence.review(policy, model, general, "任务上下文", answer, turn).block();
     }
 
     private static String query(Toolkit toolkit, RuntimeContext ctx, String query) {

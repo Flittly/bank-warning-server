@@ -12,4 +12,6 @@ public class AiChatMessagePO {
     private String contextText;
     private Long userId;
     private LocalDateTime createdAt;
+    private Integer durationMs;
+    private String feedback;
 }
