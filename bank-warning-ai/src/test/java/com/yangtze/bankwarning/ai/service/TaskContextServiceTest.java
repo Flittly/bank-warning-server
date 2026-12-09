@@ -3,6 +3,7 @@ package com.yangtze.bankwarning.ai.service;
 import com.yangtze.bankwarning.ai.context.AiCaller;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.sql.Timestamp;
 import java.util.ArrayList;
@@ -11,6 +12,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 /**
  * 回归守卫：把「拖进对话的任务」翻译成 prompt 的那一段。
@@ -21,6 +24,60 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 @DisplayName("任务上下文：拖入任务的清洗与渲染")
 class TaskContextServiceTest {
+
+    @Test
+    void explicitSectionUsesDatabaseNameAndScopesToTaskAndCaller() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("cs.section_id = ? AND t.user_id = ?"),
+                eq("task-1"), eq("sec-7"), eq(9L)))
+                .thenReturn(List.of(Map.of("section_name", "数据库中的断面")));
+        TaskContextService context = new TaskContextService(jdbc);
+        String prompt = context.resolveMapReferences(Map.of(
+                "kind", "section", "taskId", "task-1", "objectId", "sec-7", "label", "前端别名"), AiCaller.forUser(9)).prompt();
+        assertTrue(prompt.contains("query_section_evidence"));
+        assertTrue(prompt.contains("task_id=task-1"));
+        assertTrue(prompt.contains("section_id=sec-7"));
+        assertTrue(prompt.contains("数据库中的断面"));
+        assertFalse(prompt.contains("前端别名"));
+    }
+
+    @Test
+    void bankMustBelongToTheSelectedTask() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("cs.bank_id = ? AND t.user_id = ?"),
+                eq("task-2"), eq("bank-1"), eq(9L))).thenReturn(List.of());
+        TaskContextService context = new TaskContextService(jdbc);
+        Map<String, String> selection = Map.of("kind", "bank", "taskId", "task-2", "objectId", "bank-1");
+        String unavailable = context.resolveMapReferences(selection, AiCaller.forUser(9)).prompt();
+        assertTrue(unavailable.contains("请用户在结果地图重新选择"));
+        assertFalse(unavailable.contains("bank-1"));
+        assertEquals(unavailable, context.resolveMapReferences(selection, AiCaller.anonymous()).prompt());
+        verify(jdbc).queryForList(contains("cs.bank_id = ? AND t.user_id = ?"),
+                eq("task-2"), eq("bank-1"), eq(9L));
+        verifyNoMoreInteractions(jdbc);
+    }
+
+    @Test
+    void resolvesEveryDistinctTaskSectionPairAndKeepsValidSelections() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("cs.section_id = ? AND t.user_id = ?"), eq("task-1"), eq("sec-7"), eq(9L)))
+                .thenReturn(List.of(Map.of("section_name", "断面一")));
+        when(jdbc.queryForList(contains("cs.section_id = ? AND t.user_id = ?"), eq("task-2"), eq("sec-7"), eq(9L)))
+                .thenReturn(List.of(Map.of("section_name", "断面二")));
+        TaskContextService context = new TaskContextService(jdbc);
+        Map<String, String> first = Map.of("kind", "section", "taskId", "task-1", "objectId", "sec-7");
+        Map<String, String> second = Map.of("kind", "section", "taskId", "task-2", "objectId", "sec-7");
+        Map<String, String> denied = Map.of("kind", "section", "taskId", "task-3", "objectId", "sec-8");
+
+        var resolved = context.resolveMapReferences(List.of(first, first, denied, second), AiCaller.forUser(9));
+
+        assertEquals(List.of("task-1", "task-2"), resolved.objects().stream()
+                .map(TaskContextService.MapObject::taskId).toList());
+        assertEquals(1, resolved.unavailable());
+        assertTrue(resolved.prompt().contains("query_attached_section_evidence"));
+        assertFalse(resolved.prompt().contains("sec-8"));
+        verify(jdbc).queryForList(contains("cs.section_id = ?"), eq("task-1"), eq("sec-7"), eq(9L));
+    }
 
     private static Map<String, Object> row(String id, String name, String status, int sections) {
         Map<String, Object> m = new LinkedHashMap<>();

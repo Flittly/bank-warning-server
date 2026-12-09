@@ -4,10 +4,8 @@ import com.yangtze.bankwarning.ai.config.RagProperties;
 import com.yangtze.bankwarning.ai.context.AiCaller;
 import com.yangtze.bankwarning.ai.middleware.ReasoningTraceMiddleware;
 import com.yangtze.bankwarning.ai.security.SkillPathGuard;
-import com.yangtze.bankwarning.ai.service.KnowledgeService;
-import com.yangtze.bankwarning.ai.service.KnowledgeUnavailableException;
+import com.yangtze.bankwarning.ai.service.ChatEvidence;
 import com.yangtze.bankwarning.ai.service.ModelService;
-import com.yangtze.bankwarning.ai.service.SourceCitation;
 import com.yangtze.bankwarning.ai.service.TaskContextService;
 import com.yangtze.bankwarning.ai.workflow.PlanProgress;
 import com.yangtze.bankwarning.ai.workflow.ReportWorkflowService;
@@ -26,9 +24,7 @@ import io.agentscope.core.event.ToolCallStartEvent;
 import io.agentscope.core.event.ToolResultEndEvent;
 import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.message.Msg;
-import io.agentscope.core.message.ThinkingBlock;
 import io.agentscope.core.message.UserMessage;
-import io.agentscope.core.rag.model.Document;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,9 +35,11 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -55,11 +53,11 @@ import java.util.Map;
 public class AgentController {
 
     private static final Logger log = LoggerFactory.getLogger(AgentController.class);
+    private static final MediaType SSE_TEXT = new MediaType("text", "plain", StandardCharsets.UTF_8);
     private final HarnessAgent defaultChatAgent;
     private final ModelService modelService;
     private final ReportWorkflowService reportWorkflow;
     private final ReasoningTraceMiddleware traceMiddleware;
-    private final KnowledgeService knowledgeService;
     private final TaskContextService taskContextService;
     private final RagProperties ragProperties;
     private final com.fasterxml.jackson.databind.ObjectMapper objectMapper; // 注入 AgentScopeConfig 里那个（Jackson 2）
@@ -71,7 +69,6 @@ public class AgentController {
             @Qualifier("chatAgent") HarnessAgent defaultChatAgent,
             ModelService modelService,
             ReportWorkflowService reportWorkflow,
-            KnowledgeService knowledgeService,
             TaskContextService taskContextService,
             @Qualifier("chatTraceMiddleware") ReasoningTraceMiddleware traceMiddleware,
             RagProperties ragProperties,
@@ -80,7 +77,6 @@ public class AgentController {
         this.modelService = modelService;
         this.reportWorkflow = reportWorkflow;
         this.traceMiddleware = traceMiddleware;
-        this.knowledgeService = knowledgeService;
         this.taskContextService = taskContextService;
         this.ragProperties = ragProperties;
         this.objectMapper = objectMapper;
@@ -164,10 +160,12 @@ public class AgentController {
     @PostMapping("/chat")
     public Map<String, Object> chat(@RequestBody Map<String, Object> body) {
         ChatRequest req = prepare(body);
-        Msg response = req.agent()
+        String rawText = req.agent()
                 .call(List.of(new UserMessage("user", req.prompt())), req.ctx())
+                .map(this::extractText)
+                .defaultIfEmpty("")
+                .flatMap(text -> review(req, text))
                 .block();
-        String rawText = extractText(response);
 
         List<Map<String, String>> updatedReports = new ArrayList<>();
         String chatReply = rewriteReports(rawText, req.reportFiles(), req.hasReports(), updatedReports);
@@ -212,10 +210,15 @@ public class AgentController {
         // 由框架按类型注入到工具方法里（无 @ToolParam ⇒ 不进 Schema、模型改不了）。
         SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
         AiCaller caller = AiCaller.of(scope);
+        Object mapSelection = body.getOrDefault("mapObjects", body.get("mapObject"));
+        TaskContextService.MapReferences mapReferences = mapSelection == null ? null
+                : taskContextService.resolveMapReferences(mapSelection, caller);
+        ChatEvidence evidence = mapReferences == null ? new ChatEvidence() : new ChatEvidence(mapReferences.objects());
         RuntimeContext ctx = RuntimeContext.builder()
                 .sessionId(sessionId)
                 .userId(scope.userId() == null ? null : String.valueOf(scope.userId()))
                 .put(AiCaller.class, caller)
+                .put(ChatEvidence.class, evidence)
                 .build();
         if (!caller.isAuthenticated()) {
             // 不阻断整轮对话（可能只是鉴权配置问题），但工具层会一律拒绝取数，
@@ -224,35 +227,14 @@ public class AgentController {
         }
 
         StringBuilder prompt = new StringBuilder();
+        if (mapReferences != null) {
+            prompt.append(mapReferences.prompt());
+        }
 
         // 锁定任务放最前面：它最短、优先级最高，放在报告全文后面会被淹掉
         String taskBlock = taskContextService.describeForPrompt(taskIds, caller);
         if (!taskBlock.isEmpty()) {
             prompt.append(taskBlock).append('\n');
-        }
-
-        // 预检索：自动查知识库，将相关知识拼入 prompt（不等 agent 调用 query_knowledge）
-        try {
-            // 阶段 2：把 sessionId 作为 trace_id 传下去，一次聊天请求里的检索留痕可按它串起来。
-            List<Document> docs = knowledgeService.retrieve(
-                    question, KnowledgeService.Scenario.CHAT, caller, null, sessionId);
-            if (!docs.isEmpty()) {
-                prompt.append("以下是与用户问题相关的专业知识（系统自动检索，已为你准备好）：\n");
-                // 阶段 4：带编号与来源。chat 轨的检索在服务端一次性完成，模型若不拿到
-                // 文件名与段号，回答里就只能说「根据相关资料」，用户无法回查。
-                prompt.append(SourceCitation.render(docs));
-                prompt.append(SourceCitation.RULE).append('\n');
-            }
-        } catch (KnowledgeUnavailableException e) {
-            // 阶段 1：不再静默跳过。把原因写进 prompt，模型会明确告知用户无法查证，
-            // 而不是在完全没有资料的情况下照常编一段听起来很像的答案。
-            log.warn("[chat] 知识库不可用（{}）: {}", e.reason(), e.getMessage());
-            prompt.append("系统提示：本次未能检索到知识库（原因：")
-                    .append(e.getMessage())
-                    .append("）。若问题涉及规范条文或专业指标，请明确告知用户当前无法查证，不得编造依据。\n\n");
-        } catch (Exception e) {
-            log.error("[chat] 预检索异常", e);
-            prompt.append("系统提示：知识库检索发生异常，本次回答不得编造规范依据。\n\n");
         }
 
         // 把请求体传入的 reportIds 解析为 reports 目录内的真实文件。
@@ -300,25 +282,28 @@ public class AgentController {
                   .append("然后在单独一行写上分隔标记 <!--REPORT-->，之后输出完整的修改后报告全文。")
                   .append("如果用户不是要修改报告而只是问问题，则正常回答即可，不需要写 <!--REPORT-->。\n\n");
         }
+        prompt.append(ChatEvidence.GUIDANCE).append('\n');
         prompt.append("用户问题：").append(question);
 
-        return new ChatRequest(agent, ctx, sessionId, prompt.toString(),
+        return new ChatRequest(agent, ctx, sessionId, question, prompt.toString(), evidence,
                 reportFiles, rejectedReports, hasReports);
+    }
+
+    private Mono<String> review(ChatRequest req, String text) {
+        return req.evidence().review(req.agent().getModel(), req.question(), req.prompt(), text);
     }
 
     /**
      * 流式对话接口（SSE）。
      *
-     * <p>与 {@link #chat} 的唯一差别是「怎么消费 agent 的输出」：这里订阅
-     * {@code streamEvents()}，把 ReAct 循环内部的过程事件逐条写成 SSE 帧，
-     * 前端看到的是「思考 → 调工具 → 工具结果 → 成文」的时间线，而不是等整段返回后一次性出现。
+     * <p>订阅 {@code streamEvents()} 并实时发送工具过程。正文通过与普通接口共用的
+     * 证据检查后随最终帧返回。
      *
      * <p>帧协议（event 名 → data）：
      * <pre>
      *   start            {sessionId}
      *   round            {round}                      第 N 轮模型调用开始
      *   thinking         {delta}                      思考增量
-     *   text             {delta}                      正文增量
      *   tool_call        {id,name}                    工具开始调用（入参还没生成完）
      *   tool_args        {id,name,delta}              入参 JSON 增量
      *   tool_call_end    {id,name,args}               入参生成完毕（完整 JSON 串）
@@ -329,8 +314,7 @@ public class AgentController {
      *   done             {success,data,thinking,updatedReports,rejectedReports}
      * </pre>
      *
-     * <p>注意：{@code text} 帧只用于**显示**。真正该存什么由 {@code done.data} 决定 ——
-     * 报告改写（{@code <!--REPORT-->} 分隔符）必须等整段结束才能做。
+     * <p>前端保存 {@code done.data}。报告改写在审核通过且正文完整时进行。
      */
     @PostMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter chatStream(@RequestBody Map<String, Object> body, HttpServletResponse response) {
@@ -340,6 +324,7 @@ public class AgentController {
         // 反向代理默认会攒包，必须显式关掉，否则前端仍是一次性收到
         response.setHeader("Cache-Control", "no-cache");
         response.setHeader("X-Accel-Buffering", "no");
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
 
         ChatRequest req;
         try {
@@ -356,18 +341,21 @@ public class AgentController {
 
         Flux<AgentEvent> events = req.agent().streamEvents(
                 List.of(new UserMessage("user", req.prompt())), req.ctx());
-        Disposable sub = events.subscribe(
-                ev -> onStreamEvent(ev, emitter, st),
-                err -> {
-                    log.error("[chat-stream] 流式失败: {}", err.getMessage(), err);
-                    st.error = String.valueOf(err.getMessage());
-                    sendSse(emitter, "error", payload("message", st.error));
-                    emitter.complete();
-                },
-                () -> {
-                    finishStream(req, emitter, st);
-                    emitter.complete();
-                });
+        Disposable sub = events.doOnNext(event -> onStreamEvent(event, emitter, st))
+                .then(Mono.defer(() -> {
+                    String answer = extractText(st.result);
+                    return review(req, answer.isBlank() ? st.text.toString() : answer);
+                }))
+                .subscribe(
+                        answer -> {
+                            finishStream(req, emitter, st, answer);
+                            emitter.complete();
+                        },
+                        err -> {
+                            log.error("[chat-stream] 流式失败: {}", err.getMessage(), err);
+                            sendSse(emitter, "error", payload("message", String.valueOf(err.getMessage())));
+                            emitter.complete();
+                        });
         // 客户端断开 / 超时 → 取消订阅，让 agent 那一路停下来，别白烧 token
         emitter.onCompletion(sub::dispose);
         emitter.onTimeout(() -> {
@@ -381,8 +369,8 @@ public class AgentController {
     /** 把 2.0.4 的 32 类 AgentEvent 收敛成前端需要的几帧；其余事件（*BlockStart/*BlockEnd 等）不推。 */
     private void onStreamEvent(AgentEvent event, SseEmitter emitter, ChatStreamState st) {
         if (event instanceof TextBlockDeltaEvent e) {
+            // Keep drafts off the wire until the evidence check finishes.
             st.text.append(e.getDelta());
-            if (!sendSse(emitter, "text", payload("delta", e.getDelta()))) throw new StreamAborted();
         } else if (event instanceof ThinkingBlockDeltaEvent e) {
             st.thinking.append(e.getDelta());
             if (!sendSse(emitter, "thinking", payload("delta", e.getDelta()))) throw new StreamAborted();
@@ -420,11 +408,9 @@ public class AgentController {
     }
 
     /**
-     * 流结束后的收口：正文取「增量拼接」，拼不出来再退回 final Msg；
-     * 然后跑与同步接口**完全相同**的报告改写逻辑，最后发 {@code done} 帧。
+     * 已审核正文使用与同步接口相同的报告改写逻辑，最后发 {@code done} 帧。
      */
-    private void finishStream(ChatRequest req, SseEmitter emitter, ChatStreamState st) {
-        String rawText = st.text.length() > 0 ? st.text.toString() : extractText(st.result);
+    private void finishStream(ChatRequest req, SseEmitter emitter, ChatStreamState st, String rawText) {
         List<Map<String, String>> updatedReports = new ArrayList<>();
         String chatReply = rewriteReports(rawText, req.reportFiles(), req.hasReports(), updatedReports);
 
@@ -474,7 +460,8 @@ public class AgentController {
     /** 写一帧；返回 false 表示客户端已断开（不要抛 checked 异常，避免污染 reactor 的错误通道）。 */
     private boolean sendSse(SseEmitter emitter, String name, Map<String, Object> payload) {
         try {
-            emitter.send(SseEmitter.event().name(name).data(json(payload)));
+            byte[] utf8Payload = json(payload).getBytes(StandardCharsets.UTF_8);
+            emitter.send(SseEmitter.event().name(name).data(utf8Payload, SSE_TEXT));
             return true;
         } catch (Exception e) {
             log.debug("[chat-stream] 写帧失败（客户端可能已断开）: {} {}", name, e.getMessage());
@@ -501,8 +488,8 @@ public class AgentController {
     }
 
     /** 一次对话的完整前置状态（流式/非流式共用）。 */
-    private record ChatRequest(HarnessAgent agent, RuntimeContext ctx, String sessionId,
-                               String prompt, List<File> reportFiles,
+    private record ChatRequest(HarnessAgent agent, RuntimeContext ctx, String sessionId, String question,
+                               String prompt, ChatEvidence evidence, List<File> reportFiles,
                                List<String> rejectedReports, boolean hasReports) {
     }
 
@@ -514,7 +501,6 @@ public class AgentController {
         final Map<String, StringBuilder> toolResults = new LinkedHashMap<>();
         Msg result;
         int round;
-        String error;
     }
 
     /** 客户端断开：用来从 onNext 里跳出、触发取消订阅。 */
@@ -568,16 +554,8 @@ public class AgentController {
     }
 
     private String extractText(Msg msg) {
-        if (msg == null) return "";
-        String text = msg.getTextContent();
-        if (text != null && !text.isBlank()) return text;
-        List<ThinkingBlock> thoughts = msg.getContentBlocks(ThinkingBlock.class);
-        if (thoughts != null && !thoughts.isEmpty()) {
-            return thoughts.stream()
-                    .map(ThinkingBlock::getThinking)
-                    .reduce("", (a, b) -> a + (a.isEmpty() ? "" : "\n") + b);
-        }
-        return msg.getContent() != null ? msg.getContent().toString() : "";
+        String text = msg == null ? null : msg.getTextContent();
+        return text == null ? "" : text;
     }
 
     @GetMapping("/thoughts")

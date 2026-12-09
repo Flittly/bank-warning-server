@@ -1,13 +1,24 @@
 package com.yangtze.bankwarning.ai.tool;
 
+import com.yangtze.bankwarning.ai.context.AiCaller;
+import com.yangtze.bankwarning.ai.service.ChatEvidence;
+import com.yangtze.bankwarning.ai.service.TaskContextService;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.tool.ToolCallParam;
+import io.agentscope.core.tool.Toolkit;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 /**
  * {@code query_risk_data} 输出文本的格式契约。
@@ -22,6 +33,55 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
  */
 @DisplayName("断面风险数据文本格式")
 class RiskDataToolsTest {
+
+    @Test
+    void batchesVerifiedPairsUnderOneLookupAndReportsMissingSections() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("(r.task_id, r.section_id) IN ((?, ?), (?, ?), (?, ?), (?, ?))"),
+                eq("t1"), eq("s1"), eq("t1"), eq("s2"), eq("t2"), eq("s1"), eq("t2"), eq("s3"), eq(9L)))
+                .thenReturn(List.of(
+                        Map.of("task_id", "t2", "section_id", "s1", "risk_level", 3),
+                        Map.of("task_id", "t1", "section_id", "s1", "risk_level", 4),
+                        Map.of("task_id", "t1", "section_id", "s2", "risk_level", 1)));
+        var evidence = new ChatEvidence(List.of(
+                new TaskContextService.MapObject("section", "t1", "s1", "断面 1"),
+                new TaskContextService.MapObject("section", "t1", "s2", "断面 2"),
+                new TaskContextService.MapObject("section", "t2", "s1", "另一任务的断面 1"),
+                new TaskContextService.MapObject("section", "t2", "s3", "缺少结果的断面")));
+        var caller = AiCaller.forUser(9);
+        var tools = new RiskDataTools(jdbc);
+        var toolkit = new Toolkit();
+        toolkit.registerTool(tools);
+        var name = "query_attached_section_evidence";
+        var call = ToolUseBlock.builder().id("batch").name(name).input(Map.of()).build();
+        var runtime = RuntimeContext.builder().put(AiCaller.class, caller).put(ChatEvidence.class, evidence).build();
+        var output = toolkit.getTool(name).callAsync(ToolCallParam.builder()
+                .toolUseBlock(call).input(Map.of()).runtimeContext(runtime).build()).block();
+        assertNotNull(output);
+        String result = ((TextBlock) output.getOutput().getFirst()).getText();
+
+        assertTrue(result.contains("[R1] 任务 t1 · 断面 s1"));
+        assertTrue(result.contains("[R2] 任务 t1 · 断面 s2"));
+        assertTrue(result.contains("[R3] 任务 t2 · 断面 s1"));
+        assertTrue(result.contains("未查询到") && result.contains("section_id: s3"));
+        assertTrue(tools.queryAttachedSectionEvidence(caller, evidence).contains("本轮已执行"));
+        verify(jdbc).queryForList(contains("t.user_id = ?"),
+                eq("t1"), eq("s1"), eq("t1"), eq("s2"), eq("t2"), eq("s1"), eq("t2"), eq("s3"), eq(9L));
+        verifyNoMoreInteractions(jdbc);
+    }
+
+    @Test
+    void bankEvidenceUsesTaskBankAndOwnerTogether() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        when(jdbc.queryForList(contains("COALESCE(cs.bank_id, r.bank_id) = ?"),
+                eq("task-a"), eq("bank-b"), eq(9L))).thenReturn(List.of(Map.of("risk_level", 4, "section_id", "sec-1")));
+        RiskDataTools tools = new RiskDataTools(jdbc);
+        String result = tools.queryBankEvidence("task-a", "bank-b", AiCaller.forUser(9), new ChatEvidence());
+        assertTrue(result.startsWith("[R1] 任务 task-a · 岸段 bank-b"));
+        assertTrue(result.contains("sec-1"));
+        verify(jdbc).queryForList(argThat(sql -> sql.contains("r.task_id = ?") && sql.contains("t.user_id = ?")),
+                eq("task-a"), eq("bank-b"), eq(9L));
+    }
 
     private static Map<String, Object> row(Object lng, Object lat) {
         Map<String, Object> row = new LinkedHashMap<>();

@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * 任务上下文：把「任务」翻译成模型能用的东西。
@@ -45,6 +46,7 @@ public class TaskContextService {
 
     /** 一次对话最多认领多少个任务：拖入 20 个以上基本是误操作，prompt 也会被清单撑爆。 */
     static final int MAX_TASKS = 20;
+    private static final int MAX_MAP_OBJECTS = 10;
     private static final int DEFAULT_SEARCH_LIMIT = 10;
     private static final int MAX_SEARCH_LIMIT = 30;
 
@@ -84,6 +86,98 @@ public class TaskContextService {
             return renderIdsOnly(ids);
         }
         return renderLocked(ids, found);
+    }
+
+    public record MapObject(String kind, String taskId, String objectId, String name) {
+        public boolean isSection() {
+            return "section".equals(kind);
+        }
+    }
+
+    public record MapReferences(List<MapObject> objects, int unavailable, int overLimit) {
+        public String prompt() {
+            StringBuilder result = new StringBuilder();
+            if (!objects.isEmpty()) {
+                result.append("【本轮地图引用】用户明确选择了下列对象：\n");
+                for (MapObject object : objects) {
+                    result.append("- task_id=").append(object.taskId())
+                            .append(object.isSection() ? "，断面 section_id=" : "，岸段 bank_id=")
+                            .append(object.objectId()).append("，显示名为「").append(object.name()).append("」。\n");
+                }
+                result.append("用户提到「这些断面」或比较断面时，使用所有已核实的相关断面；")
+                        .append("多个断面用 query_attached_section_evidence 批量取数，单断面用 query_section_evidence，")
+                        .append("岸段用 query_bank_evidence。指向单个对象且有歧义时，先请用户确认。\n");
+            }
+            if (unavailable > 0) {
+                result.append("【地图引用不可用】").append(unavailable)
+                        .append(" 项未能核实。涉及这些对象时，请用户在结果地图重新选择并加入本轮问答。\n");
+            }
+            if (overLimit > 0) {
+                result.append("【超出地图引用上限】").append(overLimit).append(" 项未处理，请分轮提交。\n");
+            }
+            return result.toString();
+        }
+    }
+
+    /** Resolve only ids verified against the selected task and caller. Accept legacy single-object requests. */
+    public MapReferences resolveMapReferences(Object selection, AiCaller caller) {
+        List<?> inputs = selection == null ? List.of() : selection instanceof List<?> list ? list : List.of(selection);
+        AiCaller who = AiCaller.orAnonymous(caller);
+        int overLimit = Math.max(0, inputs.size() - MAX_MAP_OBJECTS);
+        List<MapObject> found = new ArrayList<>();
+        LinkedHashSet<MapObject> seen = new LinkedHashSet<>();
+        int unavailable = 0;
+        for (Object input : inputs.subList(0, inputs.size() - overLimit)) {
+            MapObject requested = parseMapObject(input);
+            if (requested == null || !who.isAuthenticated()) {
+                unavailable++;
+            } else if (seen.add(requested)) {
+                MapObject verified = resolveMapObject(requested, who);
+                if (verified == null) unavailable++;
+                else found.add(verified);
+            }
+        }
+        return new MapReferences(List.copyOf(found), unavailable, overLimit);
+    }
+
+    private static MapObject parseMapObject(Object selection) {
+        if (!(selection instanceof Map<?, ?> fields) || !(fields.get("kind") instanceof String kind)) {
+            return null;
+        }
+        String taskId = mapId(fields.get("taskId"));
+        String objectId = mapId(fields.get("objectId"));
+        if (!("section".equals(kind) || "bank".equals(kind)) || taskId == null || objectId == null) {
+            return null;
+        }
+        return new MapObject(kind, taskId, objectId, "");
+    }
+
+    private MapObject resolveMapObject(MapObject object, AiCaller who) {
+        StringBuilder sql = new StringBuilder("SELECT cs.section_name, b.bank_name FROM cross_sections cs ")
+                .append("JOIN tasks t ON t.task_id = cs.task_id ")
+                .append("LEFT JOIN banks b ON b.bank_id = cs.bank_id ")
+                .append("WHERE t.task_id = ? AND t.deleted_at IS NULL AND cs.deleted_at IS NULL ")
+                .append(object.isSection() ? "AND cs.section_id = ?" : "AND cs.bank_id = ?");
+        List<Object> args = new ArrayList<>(List.of(object.taskId(), object.objectId()));
+        appendUserFilterIfNeeded(sql, args, who);
+        sql.append(" LIMIT 1");
+        try {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql.toString(), args.toArray());
+            if (rows.isEmpty()) {
+                return null;
+            }
+            Map<String, Object> row = rows.getFirst();
+            String name = Objects.toString(row.get(object.isSection() ? "section_name" : "bank_name"), object.objectId())
+                    .replaceAll("\\p{Cntrl}", " ").strip();
+            return new MapObject(object.kind(), object.taskId(), object.objectId(), name);
+        } catch (RuntimeException e) {
+            log.warn("[task-context] 地图引用校验失败: {}", e.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    private static String mapId(Object value) {
+        return value instanceof String id && id.matches("[A-Za-z0-9_.:-]{1,128}") ? id : null;
     }
 
     /**

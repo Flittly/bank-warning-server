@@ -171,7 +171,7 @@ public final class SourceCitation {
         return docId == null || docId.isBlank() ? UNKNOWN_DOC : docId;
     }
 
-    private static String chunkId(Document doc) {
+    static String chunkId(Document doc) {
         DocumentMetadata meta = doc == null ? null : doc.getMetadata();
         if (meta == null) {
             return null;
@@ -185,7 +185,7 @@ public final class SourceCitation {
      * 取不到再退回 {@code ContentBlock.toString()}——不同 SDK 版本对非文本块的
      * 行为不一致，这里不做类型断言。
      */
-    private static String text(Document doc) {
+    static String text(Document doc) {
         DocumentMetadata meta = doc == null ? null : doc.getMetadata();
         if (meta == null || meta.getContent() == null) {
             return "";

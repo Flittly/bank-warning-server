@@ -1,6 +1,7 @@
 package com.yangtze.bankwarning.ai.tool;
 
 import com.yangtze.bankwarning.ai.context.AiCaller;
+import com.yangtze.bankwarning.ai.service.ChatEvidence;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import org.slf4j.Logger;
@@ -8,8 +9,10 @@ import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public class RiskDataTools {
@@ -37,64 +40,194 @@ public class RiskDataTools {
      */
     @Tool(name = "query_risk_data", description = "查询任务的所有断面风险评估数据，包括断面信息、风险等级、指标数据和所属银行")
     public String queryRiskData(@ToolParam(name = "task_id", description = "任务ID") String taskId,
-                                AiCaller caller) {
+                                AiCaller caller, ChatEvidence evidence) {
         AiCaller who = AiCaller.orAnonymous(caller);
         log.info("[tool] querying risk data, taskId={}, caller={}", taskId, who);
         if (!who.isAuthenticated()) {
             return AiCaller.ANONYMOUS_MESSAGE;
         }
 
-        // 坐标必须一并查回：报告要按经纬度分区汇总（与出图同一套分区），
-        // 且 Step 4 的天气查询需要 (lng, lat)——此前不带坐标，天气只能拿到 null。
-        // 口径与 VisualizationService.queryRiskData 完全一致：
-        // 断面端点在 cross_sections.geom 上（banks.geom 不被写入，不要用它）。
-        StringBuilder sql = new StringBuilder("SELECT r.section_id, cs.section_name, r.risk_level, ")
-                .append("r.indicators->>'result' as risk_value, b.bank_name, ")
-                .append("ST_X(ST_StartPoint(cs.geom)) as start_lng, ")
-                .append("ST_Y(ST_StartPoint(cs.geom)) as start_lat, ")
-                .append("ST_X(ST_EndPoint(cs.geom)) as end_lng, ")
-                .append("ST_Y(ST_EndPoint(cs.geom)) as end_lat ")
-                .append("FROM bank_risk_results r ")
-                .append("LEFT JOIN cross_sections cs ON r.section_id = cs.section_id ")
-                .append("LEFT JOIN banks b ON COALESCE(cs.bank_id, r.bank_id) = b.bank_id ")
-                .append("WHERE r.task_id = ? AND r.deleted_at IS NULL ")
-                // 人工标记无效的断面不进报告取数：与前端图面、风险段汇总同一口径，
-                // 否则「我明明藏起来的断面」会重新出现在报告文字里。
-                .append("AND COALESCE(cs.manual_invalid, false) = false ");
-        List<Object> args = new ArrayList<>();
-        args.add(taskId);
-        if (!who.seeAll()) {
-            // 管理员不加这一段（看全部）；普通用户只认自己名下的任务
-            sql.append("AND EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = r.task_id")
-                    .append(" AND t.deleted_at IS NULL AND t.user_id = ?) ");
-            args.add(who.userId());
+        Supplier<String> query = () -> renderTask(taskId, null, who, evidence);
+        return evidence == null ? query.get() : evidence.lookup(ChatEvidence.Kind.R, "task:" + taskId, query);
+    }
+
+    @Tool(name = "query_bank_evidence", description = "按已确认的任务 ID 和岸段 ID 查询该岸段内断面的存储风险结果及等级统计。")
+    public String queryBankEvidence(@ToolParam(name = "task_id", description = "任务ID") String taskId,
+                                    @ToolParam(name = "bank_id", description = "岸段ID") String bankId,
+                                    AiCaller caller, ChatEvidence evidence) {
+        AiCaller who = AiCaller.orAnonymous(caller);
+        if (!who.isAuthenticated()) {
+            return AiCaller.ANONYMOUS_MESSAGE;
         }
-        sql.append("ORDER BY r.risk_level DESC");
+        if (taskId == null || taskId.isBlank() || bankId == null || bankId.isBlank()) {
+            return "请提供准确的任务 ID 和岸段 ID。";
+        }
+        String task = taskId.strip();
+        String bank = bankId.strip();
+        Supplier<String> query = () -> renderTask(task, bank, who, evidence);
+        return evidence == null ? query.get()
+                : evidence.lookup(ChatEvidence.Kind.R, "bank:" + task + "\u0000" + bank, query);
+    }
 
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql.toString(), args.toArray());
+    @Tool(name = "query_section_evidence", description = "按真实任务 ID 和断面 ID 查一个断面的存储风险等级、原始指标字段和结果沿用或人工编辑状态。")
+    public String querySectionEvidence(@ToolParam(name = "task_id", description = "任务ID") String taskId,
+                                       @ToolParam(name = "section_id", description = "准确的断面ID") String sectionId,
+                                       AiCaller caller, ChatEvidence evidence) {
+        AiCaller who = AiCaller.orAnonymous(caller);
+        if (!who.isAuthenticated()) {
+            return AiCaller.ANONYMOUS_MESSAGE;
+        }
+        if (taskId == null || taskId.isBlank() || sectionId == null || sectionId.isBlank()) {
+            return "请提供准确的任务 ID 和断面 ID。";
+        }
+        String task = taskId.strip();
+        String section = sectionId.strip();
+        SectionKey key = new SectionKey(task, section);
+        Supplier<String> query = () -> renderSection(key, loadRows(null, null, List.of(key), who), evidence);
+        return evidence == null ? query.get()
+                : evidence.lookup(ChatEvidence.Kind.R, "section:" + task + "\u0000" + section, query);
+    }
 
+    @Tool(name = "query_attached_section_evidence",
+            description = "批量读取本轮从地图引用的所有已核实断面风险结果。适合比较多个断面的等级与指标，按任务和断面分别返回证据。")
+    public String queryAttachedSectionEvidence(AiCaller caller, ChatEvidence evidence) {
+        AiCaller who = AiCaller.orAnonymous(caller);
+        if (!who.isAuthenticated()) {
+            return AiCaller.ANONYMOUS_MESSAGE;
+        }
+        if (evidence == null || evidence.attachedSections().isEmpty()) {
+            return "本轮没有已核实的附加断面，请用户从结果地图加入断面。";
+        }
+        List<SectionKey> selected = evidence.attachedSections().stream()
+                .map(object -> new SectionKey(object.taskId(), object.objectId())).toList();
+        return evidence.lookup(ChatEvidence.Kind.R, "attached-sections", () -> {
+            Map<SectionKey, List<Map<String, Object>>> bySection = loadRows(null, null, selected, who)
+                    .stream().collect(Collectors.groupingBy(row -> new SectionKey(
+                            String.valueOf(row.get("task_id")), String.valueOf(row.get("section_id")))));
+            return selected.stream().map(key -> renderSection(key, bySection.getOrDefault(key, List.of()), evidence))
+                    .collect(Collectors.joining("\n\n"));
+        });
+    }
+
+    private record SectionKey(String taskId, String sectionId) {}
+
+    private String renderTask(String taskId, String bankId, AiCaller who, ChatEvidence evidence) {
+        List<Map<String, Object>> rows = loadRows(taskId, bankId, List.of(), who);
+        String scope = bankId == null ? taskId : taskId + " · 岸段 " + bankId;
         if (rows.isEmpty()) {
-            // 三种情况共用一句话：任务不存在 / 已删除 / 不属于你 —— 对外不可区分
-            return AiCaller.NOT_FOUND_MESSAGE + "（task_id: " + taskId + "）";
+            return AiCaller.NOT_FOUND_MESSAGE + "（task_id: " + taskId
+                    + (bankId == null ? "" : "，bank_id: " + bankId) + "）";
         }
 
         int[] counts = new int[3]; // high, medium, low
         String details = rows.stream().map(row -> {
-            Object rl = row.get("risk_level");
-            int level;
-            if (rl instanceof Number n) { level = n.intValue(); }
-            else if (rl instanceof String s) { try { level = Integer.parseInt(s); } catch (NumberFormatException e) { level = 0; } }
-            else { level = 0; }
+            int level = riskLevel(row);
             if (level >= 4) counts[0]++;
             else if (level >= 2) counts[1]++;
             else counts[2]++;
-
             return sectionLine(row, level);
         }).collect(Collectors.joining("\n"));
 
-        return String.format(
+        String result = String.format(
                 "任务 %s 的风险评估结果（共 %d 个断面）：\n高风险：%d 个 | 中风险：%d 个 | 低风险：%d 个\n\n详细数据：\n%s",
-                taskId, rows.size(), counts[0], counts[1], counts[2], details);
+                scope, rows.size(), counts[0], counts[1], counts[2], details);
+        return evidence == null ? result : evidence.risk(scope, "任务 " + scope + " · 存储风险结果汇总", result);
+    }
+
+    private String renderSection(SectionKey key, List<Map<String, Object>> rows, ChatEvidence evidence) {
+        String taskId = key.taskId();
+        String sectionId = key.sectionId();
+        if (rows.isEmpty()) {
+            return AiCaller.NOT_FOUND_MESSAGE + "（task_id: " + taskId + "，section_id: " + sectionId + "）";
+        }
+        if (rows.size() != 1) {
+            return "同一断面存在多条结果，暂时无法确认应采用哪一条（task_id: "
+                    + taskId + "，section_id: " + sectionId + "）。";
+        }
+        Map<String, Object> row = rows.getFirst();
+        String label = "任务 " + taskId + " · 断面 " + sectionId + " · 存储风险结果";
+        int level = riskLevel(row);
+        String levelText = level >= 1 && level <= 4 ? Integer.toString(level) : "缺失或超出等级范围";
+        String result = "断面名称：" + row.getOrDefault("section_name", "未知")
+                + "\n岸段名称：" + row.getOrDefault("bank_name", "未知")
+                + "\n存储风险等级：" + levelText
+                + "\n起点坐标：" + coordText(row)
+                + "\n指标存储值：" + row.get("stored_indicators")
+                + "\n沿用其他任务结果：" + (Boolean.TRUE.equals(row.get("copied_result")) ? "有记录" : "无记录")
+                + "\n人工编辑记录：" + (Boolean.TRUE.equals(row.get("manually_edited")) ? "有" : "无")
+                + "\n本工具未核实断面生成批次或评分版本。";
+        return evidence == null ? label + "\n" + result : evidence.risk(taskId + "\u0000" + sectionId, label, result);
+    }
+
+    private List<Map<String, Object>> loadRows(String taskId, String bankId, List<SectionKey> selected, AiCaller who) {
+        // 坐标必须一并查回：报告要按经纬度分区汇总（与出图同一套分区），
+        // 且 Step 4 的天气查询需要 (lng, lat)——此前不带坐标，天气只能拿到 null。
+        // 口径与 VisualizationService.queryRiskData 完全一致：
+        // 断面端点在 cross_sections.geom 上（banks.geom 不被写入，不要用它）。
+        boolean detailed = !selected.isEmpty();
+        StringBuilder sql = new StringBuilder("SELECT r.task_id, r.section_id, cs.section_name, r.risk_level, ")
+                .append("r.indicators->>'result' as risk_value, b.bank_name, ")
+                .append("ST_X(ST_StartPoint(cs.geom)) as start_lng, ")
+                .append("ST_Y(ST_StartPoint(cs.geom)) as start_lat, ")
+                .append("ST_X(ST_EndPoint(cs.geom)) as end_lng, ")
+                .append("ST_Y(ST_EndPoint(cs.geom)) as end_lat ");
+        if (detailed) {
+            sql.append(", r.indicators::text AS stored_indicators, (r.source_task_id IS NOT NULL) AS copied_result, ")
+                    .append("(r.edit_state IS NOT NULL) AS manually_edited ");
+        }
+        sql.append("FROM bank_risk_results r ")
+                .append("LEFT JOIN cross_sections cs ON r.section_id = cs.section_id ");
+        if (detailed) {
+            sql.append("AND cs.task_id = r.task_id AND cs.deleted_at IS NULL ");
+        }
+        sql.append("LEFT JOIN banks b ON COALESCE(cs.bank_id, r.bank_id) = b.bank_id ")
+                .append("WHERE r.deleted_at IS NULL ")
+                // 人工标记无效的断面不进报告取数：与前端图面、风险段汇总同一口径，
+                // 否则「我明明藏起来的断面」会重新出现在报告文字里。
+                .append("AND COALESCE(cs.manual_invalid, false) = false ");
+        List<Object> args = new ArrayList<>();
+        if (detailed) {
+            sql.append("AND (r.task_id, r.section_id) IN (")
+                    .append(String.join(", ", Collections.nCopies(selected.size(), "(?, ?)"))).append(") ");
+            for (SectionKey key : selected) {
+                args.add(key.taskId());
+                args.add(key.sectionId());
+            }
+        } else {
+            sql.append("AND r.task_id = ? ");
+            args.add(taskId);
+        }
+        if (bankId != null) {
+            sql.append("AND COALESCE(cs.bank_id, r.bank_id) = ? ");
+            args.add(bankId);
+        }
+        if (detailed || !who.seeAll()) {
+            sql.append("AND EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = r.task_id")
+                    .append(" AND t.deleted_at IS NULL");
+            if (!who.seeAll()) {
+                sql.append(" AND t.user_id = ?");
+                args.add(who.userId());
+            }
+            sql.append(") ");
+        }
+        sql.append("ORDER BY r.risk_level DESC");
+
+        return jdbcTemplate.queryForList(sql.toString(), args.toArray());
+    }
+
+    private static int riskLevel(Map<String, Object> row) {
+        Object value = row.get("risk_level");
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value instanceof String text) {
+            try {
+                return Integer.parseInt(text);
+            } catch (NumberFormatException ignored) {
+                return 0;
+            }
+        }
+        return 0;
     }
 
     /**
