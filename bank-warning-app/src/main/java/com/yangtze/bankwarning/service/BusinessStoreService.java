@@ -1688,6 +1688,10 @@ public class BusinessStoreService {
 
     // ==================== SectionProfile ====================
 
+    public List<String> listTaskDemKeys(String taskId) {
+        return sectionProfileMapper.selectTaskDemKeys(taskId, SecurityUtils.getCurrentUserIdForDataFilter());
+    }
+
     public List<SectionProfileResponse> listSectionProfiles(String taskId) {
         Long userId = SecurityUtils.getCurrentUserIdForDataFilter();
         return sectionProfileMapper.selectByTaskId(taskId, userId)

@@ -136,8 +136,10 @@ class TiffServiceTerrainAccessTest {
 
         assertThrows(IllegalArgumentException.class, () -> service.requestTerrainBuild(KEY));
         assertThrows(IllegalArgumentException.class, () -> service.fetchTerrainStatus(KEY));
-        // 两次调用都查了库（每次请求各判一次归属，不做缓存）
-        verify(mapper, times(2)).selectByTiffKey(KEY);
+        assertThrows(IllegalArgumentException.class, () -> service.fetchTerrainGrid(KEY));
+        assertThrows(IllegalArgumentException.class, () -> service.fetchTerrainVelocity(KEY, "scene", 0));
+        // 四次调用都查了库（每次请求各判一次归属，不做缓存）
+        verify(mapper, times(4)).selectByTiffKey(KEY);
     }
 
     // ==================== 瓦片 ====================

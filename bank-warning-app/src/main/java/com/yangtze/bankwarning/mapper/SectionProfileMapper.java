@@ -9,6 +9,8 @@ import java.util.List;
 @Mapper
 public interface SectionProfileMapper {
 
+    List<String> selectTaskDemKeys(@Param("taskId") String taskId, @Param("userId") Long userId);
+
     List<SectionProfilePO> selectByTaskId(@Param("taskId") String taskId, @Param("userId") Long userId);
 
     SectionProfilePO selectLatestBySectionId(@Param("sectionId") String sectionId, @Param("userId") Long userId);

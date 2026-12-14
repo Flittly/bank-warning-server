@@ -566,6 +566,11 @@ public class BusinessController {
         return payload;
     }
 
+    @GetMapping("/tasks/{task_id}/terrain-keys")
+    public Map<String, Object> listTaskDemKeys(@PathVariable("task_id") String taskId) {
+        return Map.of("keys", businessStoreService.listTaskDemKeys(taskId));
+    }
+
     @GetMapping("/tasks/{task_id}/section-profiles")
     public Map<String, Object> listSectionProfiles(@PathVariable("task_id") String taskId) {
         return Map.of("success", true, "task_id", taskId, "profiles", businessStoreService.listSectionProfiles(taskId));

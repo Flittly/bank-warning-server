@@ -297,6 +297,17 @@ public class TiffService {
         return callModelServiceJson(buildModelServiceUri(modelServiceBaseUrl, "/v0/dem/terrain/status", tiffKey, null), false);
     }
 
+    public Map<String, Object> fetchTerrainVelocity(String tiffKey, String sceneId, int frame) {
+        requireAccessibleTiff(tiffKey);
+        Map<String, Object> params = Map.of("tiff_key", tiffKey, "scene_id", sceneId, "frame", frame);
+        return callModelServiceJson(buildModelServiceUri(modelServiceBaseUrl, "/v0/dem/terrain/grid", params), false);
+    }
+
+    public Map<String, Object> fetchTerrainGrid(String tiffKey) {
+        requireAccessibleTiff(tiffKey);
+        return callModelServiceJson(buildModelServiceUri(modelServiceBaseUrl, "/v0/dem/terrain/grid", tiffKey, null), false);
+    }
+
     /** 开始（或确认）切片。幂等：已就绪且未过期时模型服务什么都不做。 */
     public Map<String, Object> requestTerrainBuild(String tiffKey) {
         requireAccessibleTiff(tiffKey);

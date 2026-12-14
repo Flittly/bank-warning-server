@@ -22,6 +22,13 @@
         <result property="userId" column="user_id"/>
     </resultMap>
 
+    <select id="selectTaskDemKeys" resultType="string">
+        SELECT DISTINCT TRIM(dem_id) FROM section_profiles
+        WHERE task_id = #{taskId} AND deleted_at IS NULL AND TRIM(dem_id) != ''
+          AND (user_id = #{userId} OR #{userId, jdbcType=BIGINT} IS NULL)
+        ORDER BY 1
+    </select>
+
     <select id="selectByTaskId" resultMap="SectionProfileResultMap">
         SELECT * FROM section_profiles
         WHERE task_id = #{taskId} AND deleted_at IS NULL AND (user_id = #{userId} OR #{userId, jdbcType=BIGINT} IS NULL)

@@ -74,11 +74,23 @@ public class TiffController {
     }
 
     // ==================== 三维地形 ====================
-    // 三个接口都先过 TiffService.requireAccessibleTiff：DEM 按用户隔离，瓦片不能走无鉴权的静态目录。
+    // 各接口都先过 TiffService.requireAccessibleTiff：DEM 按用户隔离，瓦片不能走无鉴权的静态目录。
 
     @GetMapping("/tiffs/terrain/status")
     public Map<String, Object> terrainStatus(@RequestParam("tiff_key") String tiffKey) {
         return tiffService.fetchTerrainStatus(tiffKey);
+    }
+
+    @GetMapping("/tiffs/terrain/grid")
+    public Map<String, Object> terrainGrid(@RequestParam("tiff_key") String tiffKey) {
+        return tiffService.fetchTerrainGrid(tiffKey);
+    }
+
+    @GetMapping("/tiffs/terrain/velocity")
+    public Map<String, Object> terrainVelocity(@RequestParam("tiff_key") String tiffKey,
+                                                @RequestParam("scene_id") String sceneId,
+                                                @RequestParam("frame") int frame) {
+        return tiffService.fetchTerrainVelocity(tiffKey, sceneId, frame);
     }
 
     @PostMapping("/tiffs/terrain/build")
