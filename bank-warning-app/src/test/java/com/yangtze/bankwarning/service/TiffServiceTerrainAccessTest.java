@@ -77,6 +77,32 @@ class TiffServiceTerrainAccessTest {
     // ==================== 归属校验 ====================
 
     @Test
+    void windowReachesModelAndEmptyGridHasDistinctFailure() throws Exception {
+        authenticate(OWNER, "ROLE_USER");
+        when(mapper.selectByTiffKey(KEY)).thenReturn(row(OWNER));
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        String window = "13229858.855,3785505.526,3555,1805,0.50604346";
+        server.createContext("/v0/dem/terrain/grid", exchange -> {
+            boolean matched = exchange.getRequestURI().getQuery().contains("window=" + window);
+            byte[] error = "{\"detail\":\"Empty DEM\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(matched ? 422 : 400, error.length);
+            exchange.getResponseBody().write(error);
+            exchange.close();
+        });
+        server.start();
+        try {
+            Field field = TiffService.class.getDeclaredField("modelServiceBaseUrl");
+            field.setAccessible(true);
+            field.set(service, "http://127.0.0.1:" + server.getAddress().getPort());
+            var failure = assertThrows(TiffService.GridFailure.class, () -> service.fetchTerrainGrid(KEY, window));
+            assertEquals("DEM_EMPTY", failure.code);
+            assertEquals(422, failure.status);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void ownerCanReadOwnDem() {
         authenticate(OWNER, "ROLE_USER");
         TiffBoundsPO row = row(OWNER);
@@ -136,8 +162,8 @@ class TiffServiceTerrainAccessTest {
 
         assertThrows(IllegalArgumentException.class, () -> service.requestTerrainBuild(KEY));
         assertThrows(IllegalArgumentException.class, () -> service.fetchTerrainStatus(KEY));
-        assertThrows(IllegalArgumentException.class, () -> service.fetchTerrainGrid(KEY));
-        assertThrows(IllegalArgumentException.class, () -> service.fetchTerrainVelocity(KEY, "scene", 0));
+        assertThrows(IllegalArgumentException.class, () -> service.fetchTerrainGrid(KEY, "1,2,1200,1600,0"));
+        assertThrows(IllegalArgumentException.class, () -> service.fetchTerrainVelocity(KEY, "scene", 0, "1,2,1200,1600,0"));
         // 四次调用都查了库（每次请求各判一次归属，不做缓存）
         verify(mapper, times(4)).selectByTiffKey(KEY);
     }

@@ -81,16 +81,23 @@ public class TiffController {
         return tiffService.fetchTerrainStatus(tiffKey);
     }
 
+    @org.springframework.web.bind.annotation.ExceptionHandler(TiffService.GridFailure.class)
+    public ResponseEntity<Map<String, String>> gridFailure(TiffService.GridFailure failure) {
+        return ResponseEntity.status(failure.status).body(Map.of("code", failure.code));
+    }
+
     @GetMapping("/tiffs/terrain/grid")
-    public Map<String, Object> terrainGrid(@RequestParam("tiff_key") String tiffKey) {
-        return tiffService.fetchTerrainGrid(tiffKey);
+    public Map<String, Object> terrainGrid(@RequestParam("tiff_key") String tiffKey,
+                                            @RequestParam(value = "window", defaultValue = "") String window) {
+        return tiffService.fetchTerrainGrid(tiffKey, window);
     }
 
     @GetMapping("/tiffs/terrain/velocity")
     public Map<String, Object> terrainVelocity(@RequestParam("tiff_key") String tiffKey,
                                                 @RequestParam("scene_id") String sceneId,
-                                                @RequestParam("frame") int frame) {
-        return tiffService.fetchTerrainVelocity(tiffKey, sceneId, frame);
+                                                @RequestParam("frame") int frame,
+                                                @RequestParam(value = "window", defaultValue = "") String window) {
+        return tiffService.fetchTerrainVelocity(tiffKey, sceneId, frame, window);
     }
 
     @PostMapping("/tiffs/terrain/build")

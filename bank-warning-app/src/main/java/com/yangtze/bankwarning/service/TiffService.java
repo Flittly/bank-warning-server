@@ -297,21 +297,32 @@ public class TiffService {
         return callModelServiceJson(buildModelServiceUri(modelServiceBaseUrl, "/v0/dem/terrain/status", tiffKey, null), false);
     }
 
-    public Map<String, Object> fetchTerrainVelocity(String tiffKey, String sceneId, int frame) {
+    public Map<String, Object> fetchTerrainVelocity(String tiffKey, String sceneId, int frame, String window) {
         requireAccessibleTiff(tiffKey);
-        Map<String, Object> params = Map.of("tiff_key", tiffKey, "scene_id", sceneId, "frame", frame);
+        Map<String, Object> params = Map.of("tiff_key", tiffKey, "scene_id", sceneId, "frame", frame, "window", window);
         return callModelServiceJson(buildModelServiceUri(modelServiceBaseUrl, "/v0/dem/terrain/grid", params), false);
     }
 
-    public Map<String, Object> fetchTerrainGrid(String tiffKey) {
+    public Map<String, Object> fetchTerrainGrid(String tiffKey, String window) {
         requireAccessibleTiff(tiffKey);
-        return callModelServiceJson(buildModelServiceUri(modelServiceBaseUrl, "/v0/dem/terrain/grid", tiffKey, null), false);
+        return callModelServiceJson(buildModelServiceUri(modelServiceBaseUrl, "/v0/dem/terrain/grid", Map.of("tiff_key", tiffKey, "window", window)), false);
     }
 
     /** 开始（或确认）切片。幂等：已就绪且未过期时模型服务什么都不做。 */
     public Map<String, Object> requestTerrainBuild(String tiffKey) {
         requireAccessibleTiff(tiffKey);
         return callModelServiceJson(buildModelServiceUri(modelServiceBaseUrl, "/v0/dem/terrain/build", tiffKey, null), true);
+    }
+
+    public static final class GridFailure extends RuntimeException {
+        public final int status;
+        public final String code;
+
+        GridFailure(int status, String code, Exception cause) {
+            super(code, cause);
+            this.status = status;
+            this.code = code;
+        }
     }
 
     private Map<String, Object> callModelServiceJson(URI uri, boolean post) {
@@ -326,10 +337,26 @@ public class TiffService {
             int status = exception.getStatusCode().value();
             String detail = shorten(exception.getResponseBodyAsString());
             log.warn("[dem-terrain] 模型服务返回错误, uri={}, status={}, detail={}", uri.getPath(), status, detail);
+            if (uri.getPath().endsWith("/terrain/grid")) {
+                if (status == 422 && detail.contains("Empty DEM"))
+                    throw new GridFailure(422, "DEM_EMPTY", exception);
+                if (status == 422)
+                    throw new GridFailure(422, detail.contains("Invalid detail")
+                            ? "WINDOW_INVALID" : "GRID_INVALID", exception);
+                if (status == 404 && detail.contains("DEM unavailable"))
+                    throw new GridFailure(404, "DEM_UNAVAILABLE", exception);
+                if (status == 404) throw new GridFailure(502, "GRID_ENDPOINT_MISSING", exception);
+                throw new GridFailure(status == 504 ? 504 : 502, "GRID_UPSTREAM", exception);
+            }
             if (status == 404 || status == 400) {
                 throw new IllegalArgumentException("DEM 三维地形请求被拒绝：" + detail);
             }
             throw new IllegalStateException("DEM 三维地形生成失败：" + detail, exception);
+        } catch (org.springframework.web.client.ResourceAccessException exception) {
+            if (!uri.getPath().endsWith("/terrain/grid")) throw exception;
+            boolean timeout = exception.getMostSpecificCause() instanceof java.net.SocketTimeoutException
+                    || exception.getMostSpecificCause() instanceof java.net.http.HttpTimeoutException;
+            throw new GridFailure(timeout ? 504 : 503, timeout ? "GRID_TIMEOUT" : "GRID_OFFLINE", exception);
         }
     }
 
