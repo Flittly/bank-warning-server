@@ -6,14 +6,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yangtze.bankwarning.ai.config.ReportRagProperties;
 import com.yangtze.bankwarning.ai.context.AiCaller;
 import com.yangtze.bankwarning.ai.middleware.ReasoningTraceMiddleware;
+import com.yangtze.bankwarning.ai.service.ChatBudget;
+import com.yangtze.bankwarning.ai.service.HarnessAgentFactory;
 import com.yangtze.bankwarning.ai.service.KnowledgeService;
 import com.yangtze.bankwarning.ai.service.KnowledgeUnavailableException;
 import com.yangtze.bankwarning.ai.service.MarkdownReportService;
 import com.yangtze.bankwarning.ai.service.PartitionSectionCsvService;
 import com.yangtze.bankwarning.ai.service.SourceCitation;
+import com.yangtze.bankwarning.ai.service.TaskContextService;
 import com.yangtze.bankwarning.ai.service.VisualizationService;
 import com.yangtze.bankwarning.ai.store.ReportRunStore;
-import com.yangtze.bankwarning.ai.tool.BoundRiskDistributionTool;
+import com.yangtze.bankwarning.ai.store.TurnEvent;
+import com.yangtze.bankwarning.ai.store.TurnEventStore;
 import com.yangtze.bankwarning.ai.tool.RiskDataTools;
 import com.yangtze.bankwarning.ai.tool.VisualizationTools;
 import com.yangtze.bankwarning.ai.tool.WeatherTools;
@@ -121,6 +125,18 @@ public class ReportWorkflowService {
 
     @Autowired(required = false)
     private ReportRagProperties reportRagProperties;
+
+    @Autowired(required = false)
+    private HarnessAgentFactory agentFactory;
+
+    @Autowired(required = false)
+    private TurnEventStore turnEventStore;
+
+    @Autowired(required = false)
+    private TaskContextService taskContextService;
+
+    @Autowired(required = false)
+    private ChatBudget chatBudget;
 
     public ReportWorkflowService(Model model,
                                  RiskDataTools riskDataTools,
@@ -245,6 +261,19 @@ public class ReportWorkflowService {
         log.info("[workflow] task output dir: {}", taskDir);
         VisualizationService.beginTask(taskDir);
 
+        TurnEventStore.TurnEventCollector workflowEvents = turnEventStore != null
+                ? turnEventStore.newCollector("report-" + runId, "report-task-" + taskId,
+                        state.caller != null ? state.caller.userId() : userId)
+                : null;
+        state.events = workflowEvents;
+        if (workflowEvents != null) {
+            workflowEvents.emit(TurnEvent.Type.TURN_START, Map.of(
+                    "track", "report",
+                    "runId", runId,
+                    "taskId", taskId,
+                    "resuming", resuming));
+        }
+
         try {
             for (int i = 0; i < STEPS.length; i++) {
                 if (state.stepStates[i] == StepState.DONE) {
@@ -252,23 +281,50 @@ public class ReportWorkflowService {
                     continue;
                 }
 
+                long stepStartedMs = System.currentTimeMillis();
                 log.info("[workflow] [{}] starting", STEPS[i].name);
                 state.stepStates[i] = StepState.IN_PROGRESS;
                 persistProgress(runId, dataFilter, i, state);
-                int traceBefore = traceMiddleware.getLog().size();
+                int traceBefore = traceMiddleware != null
+                        ? traceMiddleware.getLogForUser(state.caller != null ? state.caller.userId() : null).size()
+                        : 0;
 
                 try {
                     String result = executeOneStep(i, taskId, state);
                     state.stepStates[i] = StepState.DONE;
                     appendChartsFromTrace(state, i, traceBefore);
                     persistProgress(runId, dataFilter, i, state);
-                    log.info("[workflow] [{}] DONE", STEPS[i].name);
+                    if (workflowEvents != null) {
+                        workflowEvents.emit(TurnEvent.Type.WORKFLOW_STEP, Map.of(
+                                "runId", runId,
+                                "stepIndex", i,
+                                "stepName", STEPS[i].name,
+                                "status", "DONE",
+                                "elapsedMs", Math.max(0L, System.currentTimeMillis() - stepStartedMs),
+                                "summary", result == null ? "" : (result.length() > 300 ? result.substring(0, 300) : result)));
+                    }
+                    log.info("[workflow] [{}] DONE ({}ms)", STEPS[i].name, System.currentTimeMillis() - stepStartedMs);
                 } catch (Exception e) {
                     log.error("[workflow] [{}] FAILED: {}", STEPS[i].name, e.getMessage(), e);
                     state.stepStates[i] = StepState.FAILED;
                     state.lastError = e.getMessage();
                     persistProgress(runId, dataFilter, i, state);
                     reportRunStore.markFailed(runId, dataFilter, e.getMessage());
+                    if (workflowEvents != null) {
+                        workflowEvents.emit(TurnEvent.Type.WORKFLOW_STEP, Map.of(
+                                "runId", runId,
+                                "stepIndex", i,
+                                "stepName", STEPS[i].name,
+                                "status", "FAILED",
+                                "elapsedMs", Math.max(0L, System.currentTimeMillis() - stepStartedMs),
+                                "error", String.valueOf(e.getMessage())));
+                        workflowEvents.emit(TurnEvent.Type.TURN_END, Map.of(
+                                "track", "report",
+                                "runId", runId,
+                                "status", "FAILED",
+                                "failedStep", STEPS[i].name,
+                                "error", String.valueOf(e.getMessage())));
+                    }
                     throw new RuntimeException("Step " + STEPS[i].name + " failed: " + e.getMessage(), e);
                 }
             }
@@ -295,6 +351,14 @@ public class ReportWorkflowService {
             }
 
             reportRunStore.markFinished(runId, dataFilter, savedFileName);
+            if (workflowEvents != null) {
+                workflowEvents.emit(TurnEvent.Type.TURN_END, Map.of(
+                        "track", "report",
+                        "runId", runId,
+                        "status", "FINISHED",
+                        "reportFileName", savedFileName == null ? "" : savedFileName,
+                        "reportLength", finalReport.length()));
+            }
             return mdContent;
         } finally {
             VisualizationService.endTask();
@@ -399,78 +463,86 @@ public class ReportWorkflowService {
         };
     }
 
-    /**
-     * 给「让模型去调工具」的那一轮准备运行时上下文。
-     *
-     * <p>为什么要显式传：本工作流每一步都是把指令拼进 prompt、让模型去调
-     * {@code query_risk_data} / {@code generate_*}。工具执行在 ReAct 线程上，
-     * 读不到 SecurityContext（ThreadLocal 不跨线程），而工具层的归属校验会
-     * fail-closed 拒绝 ⇒ 报告会「静默」变成空数据。
-     *
-     * <p>{@code state.caller} 为空（从 DB 恢复的旧 checkpoint）时，在当前线程重新取一次
-     * SecurityContext —— 断点续跑同样发生在 HTTP 请求线程上，取得到。
-     */
-    private RuntimeContext toolContext(WorkflowState state) {
-        AiCaller caller = state.caller != null
+    private AiCaller resolveCaller(WorkflowState state) {
+        return state.caller != null
                 ? state.caller
                 : AiCaller.of(SecurityUtils.getDataScope());
-        return RuntimeContext.builder().put(AiCaller.class, caller).build();
     }
 
-    private String step1QueryData(String taskId, WorkflowState state) {
-        Toolkit toolkit = new Toolkit();
-        toolkit.registerTool(riskDataTools);
-
-        ReActAgent agent = buildMiniAgent("step1_query_data", toolkit, """
-                你正在执行 Step 1：查询任务的所有断面风险数据。
-                必须且只能调用工具 query_risk_data，参数 taskId 为：%s。
-                返回工具的原始输出，不要做任何加工。
-                """.formatted(taskId));
-
-        Msg out = agent.call(List.of(new UserMessage("user", "开始查询任务数据")), toolContext(state)).block();
-        String result = out.getTextContent();
-        state.context.put("riskDataText", result);
-        return "已查询任务 " + taskId + " 的断面风险数据";
-    }
-
-    private String step2GenDistribution(String taskId, WorkflowState state) {
-        Toolkit toolkit = new Toolkit();
-        Map<String, Object> split = splitConfigOf(state);
-        if (split == null) {
-            toolkit.registerTool(visualizationTools);
-            toolkit.removeTool("generate_scour_heatmap");
-            toolkit.removeTool("generate_section_comparison_chart");
-        } else {
-            // 分幅参数**闭包进工具**而不是写进提示词让模型转述：
-            // 模型漏传/改坏 JSON 会让出图分区与报告分区对不上，而且不报错。
-            // 绑定版工具对模型只暴露 task_id，其余参数由 Java 侧固定。
-            toolkit.registerTool(new BoundRiskDistributionTool(
-                    visualizationService,
-                    intOf(split.get("rows")), intOf(split.get("cols")),
-                    (String) state.context.get("splitTilesJson")));
+    private RuntimeContext toolContext(WorkflowState state, ChatBudget.Turn budgetTurn) {
+        AiCaller caller = resolveCaller(state);
+        RuntimeContext.Builder builder = RuntimeContext.builder()
+                .put(AiCaller.class, caller);
+        if (caller.userId() != null) {
+            builder.userId(String.valueOf(caller.userId()));
         }
+        if (state.events != null) {
+            builder.put(TurnEventStore.TurnEventCollector.class, state.events);
+        }
+        if (budgetTurn != null) {
+            builder.put(ChatBudget.Turn.class, budgetTurn);
+        }
+        return builder.build();
+    }
 
-        ReActAgent agent = buildMiniAgent("step2_gen_distribution", toolkit, """
-                你正在执行 Step 2：生成任务的风险分布图。
-                必须且只能调用工具 generate_risk_distribution_map，参数 taskId 为：%s。
-                返回工具的原始输出（必须原样返回，尤其是其中的「分区明细(JSON)」一行，不要精简）。
-                """.formatted(taskId));
+    /**
+     * Step 1（确定性直调）：直接通过 {@link RiskDataTools#queryTaskSectionsDirect} 读取任务断面与指标，
+     * 复用同一份 SQL 与 {@link AiCaller} 归属校验，同时落结构化 {@code riskRows} 与 {@code riskDataText}，
+     * 告别无意义的 LLM 文本搬运和正则丢失字段风险。
+     */
+    private String step1QueryData(String taskId, WorkflowState state) {
+        AiCaller caller = resolveCaller(state);
+        RiskDataTools.TaskSectionsSnapshot snapshot = riskDataTools.queryTaskSectionsDirect(taskId, caller);
+        state.context.put("riskDataText", snapshot.formattedText());
+        List<Map<String, Object>> serializableRows = new ArrayList<>(snapshot.sections().size());
+        for (RiskDataTools.SectionRecord rec : snapshot.sections()) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", rec.name());
+            row.put("section_id", rec.sectionId());
+            row.put("bank_name", rec.bankName());
+            row.put("level", rec.level());
+            row.put("risk_value", rec.riskValue());
+            row.put("lng", rec.lng());
+            row.put("lat", rec.lat());
+            serializableRows.add(row);
+        }
+        state.context.put("riskRows", serializableRows);
+        return "已确定性查询任务 " + taskId + " 的 " + snapshot.sections().size() + " 条断面风险数据";
+    }
 
-        Msg out = agent.call(List.of(new UserMessage("user", "开始生成风险分布图")), toolContext(state)).block();
-        String result = out.getTextContent();
-        state.context.put("distributionMapText", result);
-        // 兜底捕获：模型若没原样回传，appendChartsFromTrace 还会从中间件的工具结果里再取一次
-        capturePartitions(state, result);
-        return result;
+    /**
+     * Step 2（确定性直调）：直接校验权限后调用 {@link VisualizationService#generateRiskMap}，
+     * 从强类型返回结构中直接提取 {@code partitions} 与 {@code charts}，零 LLM 往返、零转述丢失。
+     */
+    private String step2GenDistribution(String taskId, WorkflowState state) {
+        AiCaller caller = resolveCaller(state);
+        if (!caller.isAuthenticated()) {
+            throw new IllegalStateException(AiCaller.ANONYMOUS_MESSAGE);
+        }
+        if (taskContextService != null && !taskContextService.canAccessTask(taskId, caller)) {
+            throw new IllegalStateException(AiCaller.NOT_FOUND_MESSAGE + "（task_id: " + taskId + "）");
+        }
+        Map<String, Object> split = splitConfigOf(state);
+        Integer splitRows = split == null ? null : intOf(split.get("rows"));
+        Integer splitCols = split == null ? null : intOf(split.get("cols"));
+        String splitTilesJson = split == null ? null : (String) state.context.get("splitTilesJson");
+
+        Map<String, Object> rawResult = visualizationService.generateRiskMap(
+                taskId, null, splitRows, splitCols, splitTilesJson);
+        String formatted = VisualizationTools.formatResult(rawResult);
+        state.context.put("distributionMapText", formatted);
+        capturePartitions(state, formatted);
+        recordChartPaths(state, "generate_risk_distribution_map", rawResult);
+        return formatted;
     }
 
     private String step3FilterHighRisk(WorkflowState state) {
-        String riskDataText = (String) state.context.get("riskDataText");
-        if (riskDataText == null) {
+        List<RiskRow> rows = readRiskRows(state);
+        if (rows.isEmpty() && state.context.get("riskDataText") == null) {
             throw new IllegalStateException("Step 1 未执行，无法筛选");
         }
         List<HighRiskSection> highRisk = new ArrayList<>();
-        for (RiskRow row : parseRiskRows(riskDataText)) {
+        for (RiskRow row : rows) {
             // 坐标一并带出：Step 4 的天气查询按 (lng, lat) 调外部接口，
             // 以及 Step 6 的经纬度分区归属，都需要它。
             if (row.level() >= 3) {
@@ -492,43 +564,57 @@ public class ReportWorkflowService {
         return "筛选出 " + highRisk.size() + " 个高风险断面（风险等级 >= 3）";
     }
 
+    /**
+     * Step 4（确定性直调）：遍历全部高风险断面按 2 位小数网格去重直调天气能力，
+     * 彻底解除原先 {@code maxIters(3)} 截断高风险断面的限制，且免除 LLM 调度耗时与 Token 消耗。
+     */
     private String step4QueryWeather(WorkflowState state) {
         List<Map<String, Object>> highRisk = readHighRiskSections(state);
         if (highRisk.isEmpty()) {
-            state.context.put("weatherResults", new LinkedHashMap<String, String>());
+            state.context.put("weatherResultsText", "{}");
             return "无高风险断面，跳过天气查询";
         }
 
-        Toolkit toolkit = new Toolkit();
-        toolkit.registerTool(weatherTools);
-
-        StringBuilder ctx = new StringBuilder("需要查询天气的高风险断面列表：\n");
-        for (int i = 0; i < highRisk.size(); i++) {
-            Map<String, Object> s = highRisk.get(i);
-            ctx.append(String.format("%d. 断面：%s | 风险等级：%d | 坐标：(%s, %s)\n",
-                    i + 1, s.get("name"), levelOf(s), s.get("lng"), s.get("lat")));
+        Map<String, String> gridCache = new LinkedHashMap<>();
+        Map<String, String> bySection = new LinkedHashMap<>();
+        int queried = 0;
+        for (Map<String, Object> s : highRisk) {
+            String sectionName = String.valueOf(s.getOrDefault("name", "未知"));
+            Double lng = doubleOf(s.get("lng"));
+            Double lat = doubleOf(s.get("lat"));
+            if (lng == null || lat == null) {
+                bySection.put(sectionName, "坐标缺失，无法查询天气");
+                continue;
+            }
+            String gridKey = String.format(java.util.Locale.ROOT, "%.2f,%.2f", lng, lat);
+            String summary = gridCache.computeIfAbsent(gridKey, ignored -> fetchDeterministicWeather(lng, lat));
+            bySection.put(sectionName, summary);
+            queried++;
         }
-        ctx.append("\n对每个断面调用 get_weather_forecast(lng, lat, 3) 获取未来 3 天天气。\n");
-        ctx.append("如果数据显示有暴雨/台风预警，再额外调用 get_weather_warning(lng, lat)。");
 
-        ReActAgent agent = buildMiniAgent("step4_query_weather", toolkit,
-                """
-                        你正在执行 Step 4：查询高风险断面的天气信息。
-                        输入参数：%s
-
-                        严格规则：
-                        1. 对每个高风险断面，调用 get_weather_forecast(lng, lat, 3) 获取未来 3 天天气
-                        2. 仅当预报显示暴雨/台风时，额外调用 get_weather_warning(lng, lat)
-                        3. 不要做任何其他工具调用
-                        4. 把所有结果整理成 JSON 格式：{"断面名": "天气摘要", ...}
-                        """.formatted(ctx));
-
-        Msg out = agent.call(List.of(new UserMessage("user", "开始批量查询天气")), toolContext(state)).block();
-        String result = out.getTextContent();
-        state.context.put("weatherResultsText", result);
-        return "已查询 " + highRisk.size() + " 个高风险断面的天气";
+        try {
+            state.context.put("weatherResultsText", json.writeValueAsString(bySection));
+        } catch (JsonProcessingException e) {
+            state.context.put("weatherResultsText", bySection.toString());
+        }
+        return "已确定性查询 " + queried + " 个高风险断面（" + gridCache.size() + " 个独立网格）的天气";
     }
 
+    private String fetchDeterministicWeather(double lng, double lat) {
+        String forecast = weatherTools.getWeatherForecast(lng, lat, 3);
+        if (forecast != null && (forecast.contains("暴雨") || forecast.contains("台风") || forecast.contains("大风"))) {
+            String warning = weatherTools.getWeatherWarning(lng, lat);
+            if (warning != null && !warning.isBlank() && !forecast.contains(warning.strip())) {
+                return forecast + "\n" + warning;
+            }
+        }
+        return forecast == null ? "天气查询无返回" : forecast;
+    }
+
+    /**
+     * Step 5（确定性直调）：遍历全部高风险断面直调冲淤热力图与断面对比图，
+     * 彻底解除 {@code maxIters(3)} 截断并把真实产出的图件路径直接写入 {@code state.context["charts"]}。
+     */
     private String step5GenSectionCharts(String taskId, WorkflowState state) {
         List<Map<String, Object>> highRisk = readHighRiskSections(state);
         if (highRisk.isEmpty()) {
@@ -536,26 +622,44 @@ public class ReportWorkflowService {
             return "无高风险断面，跳过";
         }
 
-        Toolkit toolkit = new Toolkit();
-        toolkit.registerTool(visualizationTools);
-        toolkit.removeTool("generate_risk_distribution_map");
-
-        StringBuilder sectionList = new StringBuilder();
+        AiCaller caller = resolveCaller(state);
+        List<Map<String, Object>> summaryEntries = new ArrayList<>();
         int unresolved = 0;
         int withChart = 0;
         for (Map<String, Object> s : highRisk) {
+            String sectionName = String.valueOf(s.getOrDefault("name", "未知"));
             String sectionId = resolveSectionId(taskId, s);
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("section_name", sectionName);
             if (sectionId == null) {
                 unresolved++;
-                // 不明说「跳过」的话，模型会拿断面名去调工具，然后拿到「没有剖面数据」
-                // 还照样写进结论——这正是之前报告缺图的假象来源。
-                sectionList.append("- 断面：").append(s.get("name"))
-                        .append(" | section_id：未解析（本次跳过，不要调用出图工具）\n");
+                entry.put("status", "skipped");
+                entry.put("reason", "section_id 未解析");
+                summaryEntries.add(entry);
+                continue;
+            }
+            if (taskContextService != null && !taskContextService.canAccessSection(sectionId, caller)) {
+                entry.put("section_id", sectionId);
+                entry.put("status", "denied");
+                entry.put("reason", AiCaller.NOT_FOUND_MESSAGE);
+                summaryEntries.add(entry);
                 continue;
             }
             withChart++;
-            sectionList.append("- 断面：").append(s.get("name"))
-                    .append(" | section_id：").append(sectionId).append('\n');
+            entry.put("section_id", sectionId);
+
+            Map<String, Object> heatmap = visualizationService.generateHeatmap(sectionId, null);
+            recordChartPaths(state, "generate_scour_heatmap", heatmap);
+            entry.put("heatmap", Boolean.TRUE.equals(heatmap.get("success"))
+                    ? heatmap.get("file_path")
+                    : "失败: " + heatmap.getOrDefault("error", "未知错误"));
+
+            Map<String, Object> comparison = visualizationService.generateSectionComparison(sectionId, null);
+            recordChartPaths(state, "generate_section_comparison_chart", comparison);
+            entry.put("comparison", Boolean.TRUE.equals(comparison.get("success"))
+                    ? comparison.get("file_path")
+                    : "失败: " + comparison.getOrDefault("error", "未知错误"));
+            summaryEntries.add(entry);
         }
         if (unresolved > 0) {
             log.warn("[workflow] {}/{} 个高风险断面解析不出 section_id（cross_sections 与 "
@@ -563,25 +667,63 @@ public class ReportWorkflowService {
                     unresolved, highRisk.size());
         }
 
-        ReActAgent agent = buildMiniAgent("step5_gen_charts", toolkit,
-                """
-                        你正在执行 Step 5：对每个高风险断面生成冲淤热力图和断面对比图。
-                        需要处理的断面列表：%s
+        try {
+            state.context.put("sectionChartsText", json.writeValueAsString(summaryEntries));
+        } catch (JsonProcessingException e) {
+            state.context.put("sectionChartsText", summaryEntries.toString());
+        }
+        return "已确定性为 " + withChart + " 个高风险断面生成图件（" + unresolved + " 个因解析不出 section_id 跳过）";
+    }
 
-                        严格规则：
-                        1. 对每个断面依次调用 generate_scour_heatmap(section_id)
-                        2. 然后调用 generate_section_comparison_chart(section_id)
-                        3. section_id **必须原样使用上面给出的那一串**（形如 sec-task-...-5），
-                           绝对不要拿断面名（如「断面6」）代替——库里两者是两套值，用名字一条也查不到
-                        4. 标了「未解析」的断面直接跳过，不要编造 section_id
-                        5. 不要调用 generate_risk_distribution_map（那是 Step 2 干的）
-                        6. 把所有图片路径整理成 JSON 返回；失败的断面在 JSON 里如实标注失败原因
-                        """.formatted(sectionList));
+    /** 将确定性出图返回的 {@code file_paths} / {@code file_path} 直接登记到 {@code state.context["charts"]}。 */
+    private void recordChartPaths(WorkflowState state, String toolName, Map<String, Object> result) {
+        if (result == null || !Boolean.TRUE.equals(result.get("success"))) {
+            return;
+        }
+        List<String> paths = new ArrayList<>();
+        Object multi = result.get("file_paths");
+        if (multi instanceof List<?> list) {
+            for (Object item : list) {
+                if (item != null && !String.valueOf(item).isBlank()) {
+                    paths.add(String.valueOf(item));
+                }
+            }
+        }
+        if (paths.isEmpty() && result.get("file_path") != null) {
+            String single = String.valueOf(result.get("file_path"));
+            if (!single.isBlank()) {
+                paths.add(single);
+            }
+        }
+        if (paths.isEmpty()) {
+            return;
+        }
+        List<Map<String, String>> charts = contextCharts(state);
+        for (String path : paths) {
+            if (containsPath(charts, path)) {
+                continue;
+            }
+            Map<String, String> chart = new LinkedHashMap<>();
+            chart.put("tool", toolName);
+            chart.put("result", filePathJson(path));
+            appendPartitionTag(chart, state, path);
+            charts.add(chart);
+        }
+        state.context.put("charts", charts);
+    }
 
-        Msg out = agent.call(List.of(new UserMessage("user", "开始生成断面图")), toolContext(state)).block();
-        String result = out.getTextContent();
-        state.context.put("sectionChartsText", result);
-        return "已为 " + withChart + " 个高风险断面发起出图（" + unresolved + " 个因解析不出 section_id 跳过）";
+    private static Double doubleOf(Object value) {
+        if (value instanceof Number n) {
+            return n.doubleValue();
+        }
+        if (value instanceof String s && !s.isBlank()) {
+            try {
+                return Double.valueOf(s.strip());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     /**
@@ -802,10 +944,22 @@ public class ReportWorkflowService {
 
         ReActAgent agent = buildMiniAgent("step6_synthesize", toolkit, fullPrompt);
 
-        Msg out = agent.call(List.of(new UserMessage("user", "请开始撰写最终报告")), toolContext(state)).block();
-        String report = out.getTextContent();
-        state.context.put("finalReport", report);
-        return report;
+        AiCaller caller = resolveCaller(state);
+        ChatBudget.Turn budgetTurn = null;
+        if (chatBudget != null && caller.userId() != null) {
+            budgetTurn = chatBudget.open(caller.userId());
+        }
+        try {
+            Msg out = agent.call(List.of(new UserMessage("user", "请开始撰写最终报告")),
+                    toolContext(state, budgetTurn)).block();
+            String report = out == null ? "" : out.getTextContent();
+            state.context.put("finalReport", report);
+            return report;
+        } finally {
+            if (budgetTurn != null) {
+                budgetTurn.close();
+            }
+        }
     }
 
     // ========== 经纬度分区（与出图同源） ==========
@@ -1012,9 +1166,32 @@ public class ReportWorkflowService {
      *
      * @return 直接喂给 Step 6 的汇总文本；不分幅 / 无数据时返回空串
      */
+    /** 优先读取 Step 1 写入的结构化 {@code riskRows}；历史 checkpoint / 单测只提供文本时回退正则解析。 */
+    @SuppressWarnings("unchecked")
+    List<RiskRow> readRiskRows(WorkflowState state) {
+        Object raw = state.context.get("riskRows");
+        if (raw instanceof List<?> list && !list.isEmpty()) {
+            List<RiskRow> rows = new ArrayList<>(list.size());
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> map) {
+                    Object rawName = map.get("name");
+                    String name = rawName == null ? "未知" : String.valueOf(rawName);
+                    Object rawId = map.get("section_id");
+                    String sectionId = rawId == null || String.valueOf(rawId).isBlank() ? null : String.valueOf(rawId).strip();
+                    int level = levelOf((Map<String, Object>) map);
+                    rows.add(new RiskRow(name, sectionId, level, doubleOf(map.get("lng")), doubleOf(map.get("lat"))));
+                }
+            }
+            if (!rows.isEmpty()) {
+                return rows;
+            }
+        }
+        return parseRiskRows((String) state.context.get("riskDataText"));
+    }
+
     String buildPartitionSummary(WorkflowState state) {
         List<Map<String, Object>> partitions = readPartitions(state);
-        List<RiskRow> rows = parseRiskRows((String) state.context.get("riskDataText"));
+        List<RiskRow> rows = readRiskRows(state);
         if (partitions.isEmpty() || rows.isEmpty()) {
             state.context.put("partitionSummary", "");
             return "";
@@ -1142,7 +1319,7 @@ public class ReportWorkflowService {
      * 断点续跑时已完成的图表不依赖中间件日志也能恢复。
      */
     private void appendChartsFromTrace(WorkflowState state, int stepIdx, int traceBefore) {
-        if (stepIdx != 1 && stepIdx != 4) {
+        if ((stepIdx != 1 && stepIdx != 4) || traceMiddleware == null) {
             return;
         }
         List<Map<String, String>> charts = contextCharts(state);
@@ -1151,7 +1328,8 @@ public class ReportWorkflowService {
                 ? List.of("generate_risk_distribution_map")
                 : List.of("generate_scour_heatmap", "generate_section_comparison_chart");
 
-        List<ReasoningTraceMiddleware.ThoughtLogEntry> entries = traceMiddleware.getLog();
+        Long traceUserId = state.caller != null ? state.caller.userId() : null;
+        List<ReasoningTraceMiddleware.ThoughtLogEntry> entries = traceMiddleware.getLogForUser(traceUserId);
         for (int i = traceBefore; i < entries.size() - 1; i++) {
             ReasoningTraceMiddleware.ThoughtLogEntry action = entries.get(i);
             if (!agentName.equals(action.getAgentName()) || !"action".equals(action.getType())) {
@@ -1265,16 +1443,17 @@ public class ReportWorkflowService {
         if (!charts.isEmpty()) {
             return charts;
         }
-        // 兼容旧逻辑：从中间件全量日志提取（新流程每步已落库，正常不会走到这里）
-        for (String p : extractPathsFromMiddleware(traceMiddleware, "step2_gen_distribution", "generate_risk_distribution_map")) {
+        // 兼容旧逻辑：从中间件当前用户日志提取（新流程每步已落库，正常不会走到这里）
+        Long traceUserId = state.caller != null ? state.caller.userId() : null;
+        for (String p : extractPathsFromMiddleware(traceMiddleware, traceUserId, "step2_gen_distribution", "generate_risk_distribution_map")) {
             charts.add(Map.of("tool", "generate_risk_distribution_map",
                     "result", filePathJson(p)));
         }
-        for (String p : extractPathsFromMiddleware(traceMiddleware, "step5_gen_charts", "generate_scour_heatmap")) {
+        for (String p : extractPathsFromMiddleware(traceMiddleware, traceUserId, "step5_gen_charts", "generate_scour_heatmap")) {
             charts.add(Map.of("tool", "generate_scour_heatmap",
                     "result", filePathJson(p)));
         }
-        for (String p : extractPathsFromMiddleware(traceMiddleware, "step5_gen_charts", "generate_section_comparison_chart")) {
+        for (String p : extractPathsFromMiddleware(traceMiddleware, traceUserId, "step5_gen_charts", "generate_section_comparison_chart")) {
             charts.add(Map.of("tool", "generate_section_comparison_chart",
                     "result", filePathJson(p)));
         }
@@ -1282,9 +1461,9 @@ public class ReportWorkflowService {
         return charts;
     }
 
-    private List<String> extractPathsFromMiddleware(ReasoningTraceMiddleware middleware, String agentName, String toolName) {
+    private List<String> extractPathsFromMiddleware(ReasoningTraceMiddleware middleware, Long userId, String agentName, String toolName) {
         List<String> paths = new ArrayList<>();
-        List<ReasoningTraceMiddleware.ThoughtLogEntry> entries = middleware.getLog();
+        List<ReasoningTraceMiddleware.ThoughtLogEntry> entries = middleware.getLogForUser(userId);
         String prefix = toolName + "(";
         for (int i = 0; i < entries.size() - 1; i++) {
             ReasoningTraceMiddleware.ThoughtLogEntry action = entries.get(i);
@@ -1309,15 +1488,21 @@ public class ReportWorkflowService {
     // ========== 辅助方法 ==========
 
     private ReActAgent buildMiniAgent(String name, Toolkit toolkit, String sysPrompt) {
-        return ReActAgent.builder()
+        if (agentFactory != null) {
+            return agentFactory.createReportMiniAgent(name, model, toolkit, skillRepositories, sysPrompt, 3);
+        }
+        ReActAgent.Builder builder = ReActAgent.builder()
                 .name(name)
                 .sysPrompt(sysPrompt)
                 .model(model)
                 .toolkit(toolkit)
                 .skillRepositories(skillRepositories)
-                .middleware(traceMiddleware)
-                .maxIters(3)
-                .build();
+                .maxIters(3);
+        if (traceMiddleware != null) {
+            builder.middleware(traceMiddleware);
+        }
+        builder.middleware(new com.yangtze.bankwarning.ai.middleware.ChatUsageMiddleware());
+        return builder.build();
     }
 
     private static Map<String, Object> toHighRiskMap(HighRiskSection section) {
@@ -1368,6 +1553,8 @@ public class ReportWorkflowService {
          * 从 DB 恢复的 state 为 null（不随 checkpoint 落库），由 toolContext 兜底重取。
          */
         AiCaller caller;
+        /** 本次运行的 Turn 事件收集器（不随 checkpoint 落库）。 */
+        TurnEventStore.TurnEventCollector events;
 
         WorkflowState() {
             stepStates = new StepState[STEPS.length];

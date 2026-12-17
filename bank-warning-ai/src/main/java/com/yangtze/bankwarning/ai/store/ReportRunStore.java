@@ -38,8 +38,12 @@ public interface ReportRunStore {
     /** RUNNING -> FINISHED（记录报告文件名）。 */
     void markFinished(String runId, Long userId, String reportFileName);
 
-    /** 启动清理：把遗留 RUNNING 标记为 FAILED（单实例重启场景）。 */
+    /** 启动/周期清理：回收已过期租约（或历史无租约）的遗留 RUNNING 记录，避免多实例误杀活跃任务。 */
     int markStaleRunsFailed(String error);
+
+    /** 为仍在运行的任务续期租约（多实例安全，默认空操作以保持测试桩兼容）。 */
+    default void renewLease(String runId, Long userId, int leaseMinutes) {
+    }
 
     /** 一条运行记录 */
     record ReportRun(Long id, String runId, String taskId, Long userId, String status,

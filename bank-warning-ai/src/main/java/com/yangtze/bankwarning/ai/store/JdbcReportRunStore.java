@@ -38,9 +38,23 @@ public class JdbcReportRunStore implements ReportRunStore {
                     + "last_error, report_file_name, created_at, started_at, updated_at, completed_at ";
 
     private final JdbcTemplate jdbcTemplate;
+    private volatile boolean leaseColumnEnsured;
 
     public JdbcReportRunStore(JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
+    }
+
+    private void ensureLeaseColumn() {
+        if (leaseColumnEnsured) {
+            return;
+        }
+        try {
+            jdbcTemplate.execute(
+                    "ALTER TABLE ai_report_runs ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMP");
+            leaseColumnEnsured = true;
+        } catch (Exception e) {
+            log.debug("[report-runs] ensure lease_expires_at skipped: {}", e.getMessage());
+        }
     }
 
     @PostConstruct
@@ -71,6 +85,8 @@ public class JdbcReportRunStore implements ReportRunStore {
                 CREATE UNIQUE INDEX IF NOT EXISTS uq_ai_report_runs_active_task
                     ON ai_report_runs(task_id) WHERE status IN ('PENDING', 'RUNNING')
                 """);
+        // 多实例安全租约列（幂等升级，老库无缝兼容）
+        ensureLeaseColumn();
         log.info("[report-runs] ai_report_runs 表已就绪");
     }
 
@@ -102,9 +118,11 @@ public class JdbcReportRunStore implements ReportRunStore {
 
     @Override
     public boolean claimRunning(String runId, Long userId) {
+        ensureLeaseColumn();
         return jdbcTemplate.update("""
                 UPDATE ai_report_runs
                    SET status = ?, started_at = COALESCE(started_at, CURRENT_TIMESTAMP),
+                       lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '15 minutes',
                        updated_at = CURRENT_TIMESTAMP
                  WHERE run_id = ? AND status IN (?, ?) AND (user_id = ? OR CAST(? AS BIGINT) IS NULL)
                 """, STATUS_RUNNING, runId, STATUS_PENDING, STATUS_FAILED, userId, userId) > 0;
@@ -113,19 +131,34 @@ public class JdbcReportRunStore implements ReportRunStore {
     @Override
     public void updateProgress(String runId, Long userId, int currentStep,
                                String stepStatesJson, String contextJson) {
+        ensureLeaseColumn();
         jdbcTemplate.update("""
                 UPDATE ai_report_runs
                    SET current_step = ?, step_states_json = ?, context_json = ?,
+                       lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '15 minutes',
                        updated_at = CURRENT_TIMESTAMP
                  WHERE run_id = ? AND status = ? AND (user_id = ? OR CAST(? AS BIGINT) IS NULL)
                 """, currentStep, stepStatesJson, contextJson, runId, STATUS_RUNNING, userId, userId);
     }
 
     @Override
-    public void markFailed(String runId, Long userId, String error) {
+    public void renewLease(String runId, Long userId, int leaseMinutes) {
+        ensureLeaseColumn();
+        int safeMinutes = Math.max(1, Math.min(leaseMinutes, 120));
         jdbcTemplate.update("""
                 UPDATE ai_report_runs
-                   SET status = ?, last_error = ?, completed_at = CURRENT_TIMESTAMP,
+                   SET lease_expires_at = CURRENT_TIMESTAMP + (? * INTERVAL '1 minute'),
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE run_id = ? AND status = ? AND (user_id = ? OR CAST(? AS BIGINT) IS NULL)
+                """, safeMinutes, runId, STATUS_RUNNING, userId, userId);
+    }
+
+    @Override
+    public void markFailed(String runId, Long userId, String error) {
+        ensureLeaseColumn();
+        jdbcTemplate.update("""
+                UPDATE ai_report_runs
+                   SET status = ?, last_error = ?, lease_expires_at = NULL, completed_at = CURRENT_TIMESTAMP,
                        updated_at = CURRENT_TIMESTAMP
                  WHERE run_id = ? AND status = ? AND (user_id = ? OR CAST(? AS BIGINT) IS NULL)
                 """, STATUS_FAILED, error, runId, STATUS_RUNNING, userId, userId);
@@ -133,9 +166,10 @@ public class JdbcReportRunStore implements ReportRunStore {
 
     @Override
     public void markFinished(String runId, Long userId, String reportFileName) {
+        ensureLeaseColumn();
         jdbcTemplate.update("""
                 UPDATE ai_report_runs
-                   SET status = ?, report_file_name = ?, completed_at = CURRENT_TIMESTAMP,
+                   SET status = ?, report_file_name = ?, lease_expires_at = NULL, completed_at = CURRENT_TIMESTAMP,
                        updated_at = CURRENT_TIMESTAMP
                  WHERE run_id = ? AND status = ? AND (user_id = ? OR CAST(? AS BIGINT) IS NULL)
                 """, STATUS_FINISHED, reportFileName, runId, STATUS_RUNNING, userId, userId);
@@ -143,11 +177,14 @@ public class JdbcReportRunStore implements ReportRunStore {
 
     @Override
     public int markStaleRunsFailed(String error) {
+        ensureLeaseColumn();
+        // 多实例安全：仅回收无租约（旧数据）或租约已过期的遗留 RUNNING 任务，绝不误杀其他活跃副本的运行中任务
         return jdbcTemplate.update("""
                 UPDATE ai_report_runs
-                   SET status = ?, last_error = ?, completed_at = CURRENT_TIMESTAMP,
+                   SET status = ?, last_error = ?, lease_expires_at = NULL, completed_at = CURRENT_TIMESTAMP,
                        updated_at = CURRENT_TIMESTAMP
                  WHERE status = ?
+                   AND (lease_expires_at IS NULL OR lease_expires_at < CURRENT_TIMESTAMP)
                 """, STATUS_FAILED, error, STATUS_RUNNING);
     }
 
