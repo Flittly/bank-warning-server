@@ -4,7 +4,9 @@ import com.yangtze.bankwarning.ai.domain.po.AiChatMessagePO;
 import com.yangtze.bankwarning.ai.domain.po.AiChatSessionPO;
 import com.yangtze.bankwarning.ai.mapper.AiChatMessageMapper;
 import com.yangtze.bankwarning.ai.mapper.AiChatSessionMapper;
+import com.yangtze.bankwarning.ai.store.ChatSessionNodeStore;
 import com.yangtze.bankwarning.security.security.SecurityUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -21,10 +23,19 @@ public class AiChatMessageService {
     private final AiChatMessageMapper mapper;
     /** 只为了在写消息后刷新会话的 updated_at（列表按它排「最近」）。 */
     private final AiChatSessionMapper sessionMapper;
+    private final ChatSessionNodeStore sessionNodeStore;
 
     public AiChatMessageService(AiChatMessageMapper mapper, AiChatSessionMapper sessionMapper) {
+        this(mapper, sessionMapper, null);
+    }
+
+    @Autowired
+    public AiChatMessageService(AiChatMessageMapper mapper,
+                                AiChatSessionMapper sessionMapper,
+                                @Autowired(required = false) ChatSessionNodeStore sessionNodeStore) {
         this.mapper = mapper;
         this.sessionMapper = sessionMapper;
+        this.sessionNodeStore = sessionNodeStore;
     }
 
     public List<Map<String, Object>> listMessages(String sessionId) {
@@ -129,7 +140,26 @@ public class AiChatMessageService {
             mapper.insert(copy);
         }
         sessionMapper.touch(created.getSessionId());
+        // 同步在树状会话存储中建立 O(1) 祖先分支指针，解决 Fork 后底层上下文失忆问题
+        if (sessionNodeStore != null && currentUserId != null) {
+            String cutoffNodeId = resolveCutoffTreeNodeId(sourceSessionId, cutoff, currentUserId);
+            sessionNodeStore.createFork(sourceSessionId, created.getSessionId(), cutoffNodeId, currentUserId);
+        }
         return created;
+    }
+
+    /** 按截断下标在源会话已提交树节点中定位对应的祖先节点 ID（未命中时退回源会话当前头节点）。 */
+    private String resolveCutoffTreeNodeId(String sourceSessionId, int messageCutoffIndex, Long userId) {
+        List<ChatSessionNodeStore.SessionNode> committed = sessionNodeStore.findBranchPath(sourceSessionId, userId).stream()
+                .filter(n -> n.visibility() == ChatSessionNodeStore.Visibility.COMMITTED
+                        && (n.nodeType() == ChatSessionNodeStore.NodeType.USER
+                                || n.nodeType() == ChatSessionNodeStore.NodeType.ASSISTANT))
+                .toList();
+        if (committed.isEmpty()) {
+            return null;
+        }
+        int safeIdx = Math.max(0, Math.min(messageCutoffIndex, committed.size() - 1));
+        return committed.get(safeIdx).nodeId();
     }
 
     public void deleteBySessionId(String sessionId) {

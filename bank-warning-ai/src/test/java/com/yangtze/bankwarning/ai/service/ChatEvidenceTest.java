@@ -75,7 +75,22 @@ class ChatEvidenceTest {
         Model unused = mock(Model.class);
         assertEquals("冲积平原可由河流沉积物长期堆积形成。", review(turn, unused, true,
                 "冲积平原可由河流沉积物长期堆积形成。").text());
+        String intro = "你好！我是长江岸段风险预警平台的 AI 助手：\n1. 查询断面与岸段的风险等级\n2. 解答水文与地质知识";
+        assertEquals(intro, review(turn, unused, true, intro).text());
         verifyNoInteractions(unused);
+    }
+
+    @Test
+    void toleratesThinkingTagsMarkdownFencesAndStructuralHeadingInPartialReview() {
+        ChatEvidence evidence = new ChatEvidence();
+        evidence.risk("t/s", "任务 T · 断面 S", "等级 4");
+        Model fencedModel = reviewModel("<think>核对引用 R1...</think>\r\n```json\r\n{\"status\":\"PARTIAL\",\"approvedLines\":[1,2]}\r\n```");
+        String draft = "### 断面评估结论\n该断面风险等级为 4。[R1]\n该处必须立即封航抢险。";
+        var reviewed = review(evidence, fencedModel, false, draft);
+        assertEquals("partial", reviewed.status());
+        assertTrue(reviewed.text().contains("### 断面评估结论"));
+        assertTrue(reviewed.text().contains("风险等级为 4。[R1]"));
+        assertFalse(reviewed.text().contains("封航抢险"));
     }
 
     @Test

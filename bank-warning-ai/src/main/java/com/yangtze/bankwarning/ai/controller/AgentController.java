@@ -8,8 +8,15 @@ import com.yangtze.bankwarning.ai.service.ChatBudget;
 import com.yangtze.bankwarning.ai.service.ChatEvidence;
 import com.yangtze.bankwarning.ai.service.ChatPolicyModel;
 import com.yangtze.bankwarning.ai.service.ChatScope;
+import com.yangtze.bankwarning.ai.service.ChatTurnAttemptStore;
 import com.yangtze.bankwarning.ai.service.ModelService;
+import com.yangtze.bankwarning.ai.service.SessionContextProjector;
 import com.yangtze.bankwarning.ai.service.TaskContextService;
+import com.yangtze.bankwarning.ai.service.TurnControlChannel;
+import com.yangtze.bankwarning.ai.service.TurnFeedbackExporter;
+import com.yangtze.bankwarning.ai.store.InMemoryTurnEventStore;
+import com.yangtze.bankwarning.ai.store.TurnEvent;
+import com.yangtze.bankwarning.ai.store.TurnEventStore;
 import com.yangtze.bankwarning.ai.workflow.PlanProgress;
 import com.yangtze.bankwarning.ai.workflow.ReportWorkflowService;
 import com.yangtze.bankwarning.security.security.SecurityUtils;
@@ -31,6 +38,7 @@ import io.agentscope.core.message.UserMessage;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
@@ -67,6 +75,11 @@ public class AgentController {
     private final ChatBudget chatBudget;
     private final ChatScope chatScope;
     private final ChatPolicyModel chatPolicy;
+    private final ChatTurnAttemptStore attemptStore;
+    private final TurnEventStore turnEventStore;
+    private final SessionContextProjector sessionProjector;
+    private final TurnControlChannel turnControlChannel;
+    private final TurnFeedbackExporter turnFeedbackExporter;
     private final com.fasterxml.jackson.databind.ObjectMapper objectMapper; // 注入 AgentScopeConfig 里那个（Jackson 2）
 
     @Value("${app.ai.visualization.output-dir:visualization/output}")
@@ -83,6 +96,43 @@ public class AgentController {
             RagProperties ragProperties,
             com.fasterxml.jackson.databind.ObjectMapper objectMapper,
             ChatBudget chatBudget, ChatScope chatScope, ChatPolicyModel chatPolicy) {
+        this(defaultChatAgent, modelService, reportWorkflow, taskContextService, traceMiddleware,
+                ragProperties, objectMapper, chatBudget, chatScope, chatPolicy,
+                new ChatTurnAttemptStore(), new InMemoryTurnEventStore(),
+                null, new TurnControlChannel(), null);
+    }
+
+    public AgentController(
+            @Qualifier("chatAgent") HarnessAgent defaultChatAgent,
+            ModelService modelService,
+            ReportWorkflowService reportWorkflow,
+            TaskContextService taskContextService,
+            @Qualifier("chatTraceMiddleware") ReasoningTraceMiddleware traceMiddleware,
+            RagProperties ragProperties,
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper,
+            ChatBudget chatBudget, ChatScope chatScope, ChatPolicyModel chatPolicy,
+            ChatTurnAttemptStore attemptStore,
+            TurnEventStore turnEventStore) {
+        this(defaultChatAgent, modelService, reportWorkflow, taskContextService, traceMiddleware,
+                ragProperties, objectMapper, chatBudget, chatScope, chatPolicy,
+                attemptStore, turnEventStore, null, new TurnControlChannel(), null);
+    }
+
+    @Autowired
+    public AgentController(
+            @Qualifier("chatAgent") HarnessAgent defaultChatAgent,
+            ModelService modelService,
+            ReportWorkflowService reportWorkflow,
+            TaskContextService taskContextService,
+            @Qualifier("chatTraceMiddleware") ReasoningTraceMiddleware traceMiddleware,
+            RagProperties ragProperties,
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper,
+            ChatBudget chatBudget, ChatScope chatScope, ChatPolicyModel chatPolicy,
+            ChatTurnAttemptStore attemptStore,
+            TurnEventStore turnEventStore,
+            @Autowired(required = false) SessionContextProjector sessionProjector,
+            @Autowired(required = false) TurnControlChannel turnControlChannel,
+            @Autowired(required = false) TurnFeedbackExporter turnFeedbackExporter) {
         this.defaultChatAgent = defaultChatAgent;
         this.modelService = modelService;
         this.reportWorkflow = reportWorkflow;
@@ -93,6 +143,13 @@ public class AgentController {
         this.chatBudget = chatBudget;
         this.chatScope = chatScope;
         this.chatPolicy = chatPolicy;
+        this.attemptStore = attemptStore == null ? new ChatTurnAttemptStore() : attemptStore;
+        this.turnEventStore = turnEventStore == null ? new InMemoryTurnEventStore() : turnEventStore;
+        this.sessionProjector = sessionProjector;
+        this.turnControlChannel = turnControlChannel == null ? new TurnControlChannel() : turnControlChannel;
+        this.turnFeedbackExporter = turnFeedbackExporter == null
+                ? new TurnFeedbackExporter(this.turnEventStore, objectMapper)
+                : turnFeedbackExporter;
     }
 
     /**
@@ -206,13 +263,43 @@ public class AgentController {
         if (!(raw instanceof String question) || question.isBlank() || question.length() > maxQuestionLength) {
             return Mono.just(notice("invalid-question", "请输入有效的问题，最多 " + maxQuestionLength + " 字。", null));
         }
-        return Mono.using(() -> chatBudget.open(userId), turn ->
-                Mono.defer(() -> routeChat(body, scope, question.strip(), turn, st, emitter))
-                        .timeout(Duration.ofMillis(ragProperties.sseTimeoutMs))
-                        .onErrorResume(ChatBudget.Rejected.class, error ->
-                                Mono.just(notice(error.code(), error.getMessage(), turn.id())))
-                        .doFinally(signal -> log.info("[chat-turn] traceId={}, route={}, status={}, chargedTokens={}, signal={}",
-                                turn.id(), st.route, st.status, turn.chargedTokens(), signal)),
+        String sessionId = body.get("sessionId") instanceof String id ? id : null;
+        return Mono.using(() -> chatBudget.open(userId), turn -> {
+                    turnControlChannel.openTurn(turn.id(), userId);
+                    if (emitter != null) {
+                        sendSse(emitter, "start", payload("sessionId", sessionId, "turnId", turn.id()));
+                    }
+                    return Mono.defer(() -> routeChat(body, scope, question.strip(), turn, st, emitter))
+                            .timeout(Duration.ofMillis(ragProperties.sseTimeoutMs))
+                            .onErrorResume(ChatBudget.Rejected.class, error ->
+                                    Mono.just(notice(error.code(), error.getMessage(), turn.id())))
+                            .doOnError(error -> {
+                                String status = error instanceof java.util.concurrent.TimeoutException ? "chat-timeout" : "error";
+                                String reason = error.getClass().getSimpleName() + ": " + String.valueOf(error.getMessage());
+                                long elapsed = System.currentTimeMillis() - st.startedAtMs;
+                                attemptStore.recordAndQuarantine(userId, sessionId, turn.id(), st.route, status, reason, elapsed);
+                                if (sessionProjector != null) {
+                                    sessionProjector.recordQuarantinedAttempt(
+                                            sessionId, userId, turn.id(), status, reason, st.text.toString(), elapsed);
+                                }
+                            })
+                            .doOnCancel(() -> {
+                                long elapsed = System.currentTimeMillis() - st.startedAtMs;
+                                attemptStore.recordAndQuarantine(
+                                        userId, sessionId, turn.id(), st.route,
+                                        "aborted", "client disconnected or cancelled", elapsed);
+                                if (sessionProjector != null) {
+                                    sessionProjector.recordQuarantinedAttempt(
+                                            sessionId, userId, turn.id(), "aborted",
+                                            "client disconnected or cancelled", st.text.toString(), elapsed);
+                                }
+                            })
+                            .doFinally(signal -> {
+                                turnControlChannel.closeTurn(turn.id());
+                                log.info("[chat-turn] traceId={}, route={}, status={}, chargedTokens={}, signal={}",
+                                        turn.id(), st.route, st.status, turn.chargedTokens(), signal);
+                            });
+                },
                 ChatBudget.Turn::close)
                 .doOnNext(result -> st.status = String.valueOf(result.get("status")))
                 .onErrorResume(ChatBudget.Rejected.class, error -> Mono.just(notice(error.code(), error.getMessage(), null)))
@@ -223,40 +310,162 @@ public class AgentController {
 
     private Mono<Map<String, Object>> routeChat(Map<String, Object> body, SecurityUtils.DataScope scope, String question,
                                                 ChatBudget.Turn turn, ChatStreamState st, SseEmitter emitter) {
+        String sessionId = body.get("sessionId") instanceof String id ? id : null;
+        TurnEventStore.TurnEventCollector events = turnEventStore.newCollector(turn.id(), sessionId, scope.userId());
+        events.emit(TurnEvent.Type.TURN_START, payload(
+                "question", question,
+                "sessionId", sessionId,
+                "model", body.get("model"),
+                "taskIds", asStringList(body.get("taskIds")),
+                "reportIds", asStringList(body.get("reportIds"))));
+
         String direct = chatScope.directReply(question);
         if (direct != null) {
             st.route = "DIRECT";
+            events.emit(TurnEvent.Type.SCOPE_DECISION, payload("route", "DIRECT", "allowed", true));
+            events.emit(TurnEvent.Type.TURN_END, payload("status", "direct", "data", direct,
+                    "elapsedMs", System.currentTimeMillis() - st.startedAtMs));
             return Mono.just(notice("direct", direct, turn.id()));
         }
+        emitStage(emitter, "scope_check", "正在识别问题范围与上下文…");
         AiCaller caller = AiCaller.of(scope);
         Object mapSelection = body.getOrDefault("mapObjects", body.get("mapObject"));
         var maps = taskContextService.resolveMapReferences(mapSelection, caller);
         String tasks = taskContextService.describeForPrompt(asStringList(body.get("taskIds")), caller);
-        String sessionId = body.get("sessionId") instanceof String id ? id : null;
         String context = maps.prompt() + tasks + (asStringList(body.get("reportIds")).isEmpty() ? "" : "\n附有报告待处理。");
         return chatScope.classify(question, context, sessionId, turn).flatMap(decision -> {
             st.route = decision.route().name();
+            events.emit(TurnEvent.Type.SCOPE_DECISION, payload(
+                    "route", decision.route().name(),
+                    "allowed", decision.allowed(),
+                    "general", decision.general(),
+                    "rewrittenQuestion", decision.question()));
             if (!decision.allowed()) {
-                return Mono.just(notice("scope-" + decision.route().name().toLowerCase(java.util.Locale.ROOT),
-                        decision.reply(), turn.id()));
+                String blockedStatus = "scope-" + decision.route().name().toLowerCase(java.util.Locale.ROOT);
+                events.emit(TurnEvent.Type.TURN_END, payload(
+                        "status", blockedStatus,
+                        "data", decision.reply(),
+                        "elapsedMs", System.currentTimeMillis() - st.startedAtMs));
+                return Mono.just(notice(blockedStatus, decision.reply(), turn.id()));
             }
-            ChatRequest req = prepare(body, scope, caller, turn, maps, tasks, decision.question(), sessionId);
+            ChatRequest req = prepare(body, scope, caller, turn, maps, tasks, decision.question(), sessionId, events);
+            events.emit(TurnEvent.Type.PROMPT_ASSEMBLED, payload(
+                    "runtimeSessionId", req.ctx().getSessionId(),
+                    "hasReports", req.hasReports(),
+                    "promptLength", req.prompt().length(),
+                    "prompt", req.prompt()));
+            emitStage(emitter, "tool_gathering", "正在取证与推理分析…");
             var message = List.<Msg>of(new UserMessage("user", req.prompt()));
-            Mono<String> draft = emitter == null
-                    ? req.agent().call(message, req.ctx()).map(this::extractText).defaultIfEmpty("")
-                    : req.agent().streamEvents(message, req.ctx()).doOnNext(event -> onStreamEvent(event, emitter, st))
-                            .then(Mono.fromSupplier(() -> {
-                                String text = extractText(st.result);
-                                return text.isBlank() ? st.text.toString() : text;
-                            }));
-            return draft.flatMap(text -> req.evidence().review(chatPolicy, req.agent().getModel(), decision.general(),
-                            req.prompt(), text, turn))
+            Mono<String> draft = invokeAgentDraft(req, message, emitter, st);
+            var judgeModel = chatScope.policyModel() != null ? chatScope.policyModel() : req.agent().getModel();
+            return draft.flatMap(text -> {
+                        events.emit(TurnEvent.Type.ASSISTANT_DRAFT, payload("draft", text, "length", text.length()));
+                        emitStage(emitter, "evidence_reviewing", "正文已生成，正在核验 [R#]/[K#] 证据引用…");
+                        return req.evidence().review(chatPolicy, judgeModel, decision.general(),
+                                req.prompt(), text, turn)
+                                .flatMap(initialReview -> maybeRepairOnce(
+                                        req, decision, judgeModel, initialReview, text, turn, emitter, st, events));
+                    })
                     .map(review -> {
+                        events.emit(TurnEvent.Type.EVIDENCE_REVIEW, payload(
+                                "status", review.status(),
+                                "published", review.published(),
+                                "reportReady", review.reportReady()));
                         Map<String, Object> response = reply(req, review, turn.id());
-                        if (review.published()) turn.remember(sessionId, decision.question(), String.valueOf(response.get("data")));
+                        long elapsedMs = Math.max(0L, System.currentTimeMillis() - st.startedAtMs);
+                        if (review.published()) {
+                            String publishedData = String.valueOf(response.get("data"));
+                            turn.remember(sessionId, decision.question(), publishedData);
+                            if (sessionProjector != null) {
+                                sessionProjector.recordCommittedExchange(
+                                        sessionId, caller.userId(), turn.id(), decision.question(),
+                                        publishedData, st.thinking.toString(), null, (int) Math.min(Integer.MAX_VALUE, elapsedMs));
+                            }
+                            List<String> followUps = turnControlChannel.drainFollowUps(turn.id());
+                            if (!followUps.isEmpty()) {
+                                response.put("queuedFollowUps", followUps);
+                            }
+                        } else {
+                            // 审稿未通过（如未知引用/证据不足）：隔离底层会话记忆代际，并在树状存储记为 QUARANTINED 旁枝
+                            attemptStore.recordAndQuarantine(
+                                    caller.userId(), sessionId, turn.id(), st.route,
+                                    review.status(), "evidence review rejected", elapsedMs);
+                            if (sessionProjector != null) {
+                                sessionProjector.recordQuarantinedAttempt(
+                                        sessionId, caller.userId(), turn.id(),
+                                        review.status(), "evidence review rejected", st.text.toString(), elapsedMs);
+                            }
+                        }
+                        events.emit(TurnEvent.Type.TURN_END, payload(
+                                "status", review.status(),
+                                "published", review.published(),
+                                "data", response.get("data"),
+                                "elapsedMs", elapsedMs));
                         return response;
                     });
         });
+    }
+
+    private Mono<String> invokeAgentDraft(ChatRequest req, List<Msg> message, SseEmitter emitter, ChatStreamState st) {
+        if (emitter == null) {
+            return req.agent().call(message, req.ctx()).map(this::extractText).defaultIfEmpty("");
+        }
+        return req.agent().streamEvents(message, req.ctx())
+                .doOnNext(event -> onStreamEvent(event, emitter, st))
+                .then(Mono.fromSupplier(() -> {
+                    String text = extractText(st.result);
+                    return text.isBlank() ? st.text.toString() : text;
+                }));
+    }
+
+    /**
+     * 审稿有界自修复（最多 1 次 REPAIR_STEP）：仅当本轮已有合法证据但模型漏标/错编，
+     * 或审稿指出 MISSING 且知识查询仍有配额时触发，修复后再完整走一次证据审稿。
+     */
+    private Mono<ChatEvidence.Review> maybeRepairOnce(
+            ChatRequest req, ChatScope.Decision decision, io.agentscope.core.model.Model judgeModel,
+            ChatEvidence.Review initialReview, String initialDraft, ChatBudget.Turn turn,
+            SseEmitter emitter, ChatStreamState st, TurnEventStore.TurnEventCollector events) {
+        if (!req.evidence().canRepair(initialReview)) {
+            return Mono.just(initialReview);
+        }
+        emitStage(emitter, "repairing", "检测到引用或证据口径缺口，正在执行自检修正…");
+        events.emit(TurnEvent.Type.REPAIR_START, payload(
+                "initialStatus", initialReview.status(),
+                "reasonCode", initialReview.reasonCode(),
+                "invalidCitations", initialReview.invalidCitations()));
+        String repairPrompt = req.evidence().buildRepairPrompt(initialReview, initialDraft);
+        st.text.setLength(0);
+        st.result = null;
+        return invokeAgentDraft(req, List.of(new UserMessage("user", repairPrompt)), emitter, st)
+                .flatMap(repairedDraft -> {
+                    emitStage(emitter, "evidence_reviewing", "修正完成，正在复核证据引用…");
+                    return req.evidence().review(chatPolicy, judgeModel, decision.general(),
+                            req.prompt(), repairedDraft, turn);
+                })
+                .doOnNext(finalReview -> events.emit(TurnEvent.Type.REPAIR_END, payload(
+                        "beforeStatus", initialReview.status(),
+                        "afterStatus", finalReview.status(),
+                        "recovered", finalReview.published())))
+                .onErrorResume(err -> {
+                    if (err instanceof ChatBudget.Rejected) {
+                        return Mono.error(err);
+                    }
+                    log.warn("[chat-repair] traceId={}, repair step failed, falling back to initial review: {}",
+                            turn.id(), err.getMessage());
+                    events.emit(TurnEvent.Type.REPAIR_END, payload(
+                            "beforeStatus", initialReview.status(),
+                            "afterStatus", initialReview.status(),
+                            "recovered", false,
+                            "error", String.valueOf(err.getMessage())));
+                    return Mono.just(initialReview);
+                });
+    }
+
+    private void emitStage(SseEmitter emitter, String stage, String label) {
+        if (emitter != null) {
+            sendSse(emitter, "stage", payload("stage", stage, "label", label));
+        }
     }
 
     /**
@@ -267,7 +476,7 @@ public class AgentController {
      */
     private ChatRequest prepare(Map<String, Object> body, SecurityUtils.DataScope scope, AiCaller caller,
                                 ChatBudget.Turn turn, TaskContextService.MapReferences maps, String taskBlock,
-                                String question, String sessionId) {
+                                String question, String sessionId, TurnEventStore.TurnEventCollector events) {
         String modelKey = body.get("model") instanceof String key ? key : "";
         List<String> skills = asStringList(body.get("skills"));
         List<String> reportIds = asStringList(body.get("reportIds"));
@@ -275,12 +484,21 @@ public class AgentController {
         if (agent == null) agent = defaultChatAgent;
 
         ChatEvidence evidence = new ChatEvidence(turn.id(), maps.objects());
+        boolean useTreeHistory = sessionProjector != null
+                && caller.userId() != null
+                && sessionId != null && !sessionId.isBlank()
+                && sessionProjector.hasCommittedHistory(sessionId, caller.userId());
+        // 树状单一真相源接管上下文时，使用本轮隔离的 runtimeSessionId，彻底杜绝 AgentScope 本地文件记忆双写污染
+        String runtimeSessionId = useTreeHistory
+                ? sessionId.strip() + "#t-" + turn.id()
+                : attemptStore.resolveRuntimeSessionId(caller.userId(), sessionId);
         RuntimeContext ctx = RuntimeContext.builder()
-                .sessionId(sessionId)
+                .sessionId(runtimeSessionId)
                 .userId(scope.userId() == null ? null : String.valueOf(scope.userId()))
                 .put(AiCaller.class, caller)
                 .put(ChatEvidence.class, evidence)
                 .put(ChatBudget.Turn.class, turn)
+                .put(TurnEventStore.TurnEventCollector.class, events)
                 .build();
         if (!caller.isAuthenticated()) {
             // 不阻断整轮对话（可能只是鉴权配置问题），但工具层会一律拒绝取数，
@@ -289,6 +507,21 @@ public class AgentController {
         }
 
         StringBuilder prompt = new StringBuilder(maps.prompt());
+
+        // 优先由 PostgreSQL 树状会话投影器注入干净多轮历史（支持 Fork 祖先继承 + 自动跳过 QUARANTINED 坏节点 + Compaction）
+        if (useTreeHistory) {
+            String treeBlock = sessionProjector.projectHistoryBlock(sessionId, caller.userId());
+            if (!treeBlock.isBlank()) {
+                prompt.append(treeBlock);
+            }
+        } else if (attemptStore.currentEpoch(caller.userId(), sessionId) > 0) {
+            // 兜底：无树状历史记录但发生过代际隔离时，带入 Redis 中最近 1 轮干净对话
+            String recentClean = turn.recent(sessionId);
+            if (recentClean != null && !recentClean.isBlank()) {
+                prompt.append("上轮已核实的对话背景（供衔接上下文，具体数据仍须按本轮取证）：\n")
+                      .append(recentClean).append("\n\n");
+            }
+        }
 
         // 锁定任务放最前面：它最短、优先级最高，放在报告全文后面会被淹掉
         if (!taskBlock.isEmpty()) {
@@ -334,11 +567,11 @@ public class AgentController {
             prompt.append(String.join("\n- ", skills));
             prompt.append("\n\n");
         }
-        // 如果有报告，要求 AI 用分隔符区分"总结"和"完整修改后报告"
+        // 如果有报告，优先推荐章节级局部编辑工具（自动留快照），兼容 <!--REPORT--> 全文改写
         if (hasReports) {
-            prompt.append("重要指令：如果用户要求你修改报告内容，请你先在回复的开头用 1-2 句话简要说明你做了什么修改，")
-                  .append("然后在单独一行写上分隔标记 <!--REPORT-->，之后输出完整的修改后报告全文。")
-                  .append("如果用户不是要修改报告而只是问问题，则正常回答即可，不需要写 <!--REPORT-->。\n\n");
+            prompt.append("重要指令：如果用户要求局部修改某章节，优先调用 read_report_outline 确认章节标题，再用 patch_report_section 局部替换（自动备份快照，更安全省 Token）；")
+                  .append("仅当需要大范围重写整篇报告时，才在回复开头简要说明修改要点，并在单独一行写 <!--REPORT--> 后输出完整正文。")
+                  .append("如果用户只是提问而不是修改报告，正常回答即可，不要写 <!--REPORT-->。\n\n");
         }
         prompt.append(ChatEvidence.GUIDANCE).append('\n');
         prompt.append("用户问题：").append(question);
@@ -381,7 +614,6 @@ public class AgentController {
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
 
         ChatStreamState st = new ChatStreamState();
-        sendSse(emitter, "start", payload("sessionId", body.get("sessionId")));
         var sub = Disposables.swap();
         // 客户端断开 / 超时 → 取消订阅，让 agent 那一路停下来，别白烧 token
         emitter.onCompletion(sub::dispose);
@@ -582,12 +814,86 @@ public class AgentController {
 
     @GetMapping("/thoughts")
     public List<ReasoningTraceMiddleware.ThoughtLogEntry> getThoughts() {
-        return traceMiddleware.getLog();
+        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
+        if (traceMiddleware == null || scope == null || !scope.authenticated() || scope.userId() == null) {
+            return List.of();
+        }
+        return traceMiddleware.getLogForUser(scope.userId());
     }
 
     @DeleteMapping("/thoughts")
     public Map<String, Object> clearThoughts() {
-        traceMiddleware.clearLog();
+        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
+        if (traceMiddleware == null || scope == null || !scope.authenticated() || scope.userId() == null) {
+            return Map.of("success", false, "error", "未登录，无法清空推理日志");
+        }
+        traceMiddleware.clearLogForUser(scope.userId());
         return Map.of("success", true);
+    }
+
+    @GetMapping("/attempts")
+    public List<ChatTurnAttemptStore.AttemptRecord> getAttempts() {
+        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
+        if (scope == null || !scope.authenticated() || scope.userId() == null) {
+            return List.of();
+        }
+        return attemptStore.getAttemptsForUser(scope.userId());
+    }
+
+    @GetMapping("/turns/{turnId}/events")
+    public List<TurnEvent> getTurnEvents(@PathVariable("turnId") String turnId) {
+        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
+        if (scope == null || !scope.authenticated() || scope.userId() == null) {
+            return List.of();
+        }
+        return turnEventStore.findByTurn(turnId, scope.userId());
+    }
+
+    /** 运行中纠偏（Pi steer 语义）：在工具执行边界短路剩余耗时工具，立刻注入新意图继续推理。 */
+    @PostMapping("/turns/{turnId}/steer")
+    public Map<String, Object> steerTurn(@PathVariable("turnId") String turnId,
+                                         @RequestBody Map<String, Object> body) {
+        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
+        if (scope == null || !scope.authenticated() || scope.userId() == null) {
+            return Map.of("success", false, "error", "未登录，无法发送纠偏指令");
+        }
+        String instruction = body != null && body.get("instruction") instanceof String s ? s.strip() : "";
+        if (instruction.isEmpty() || instruction.length() > maxQuestionLength) {
+            return Map.of("success", false, "error", "请输入有效的纠偏指令");
+        }
+        boolean accepted = turnControlChannel.enqueueSteer(turnId, scope.userId(), instruction);
+        if (!accepted) {
+            return Map.of("success", false, "error", "当前回合已结束、无权限或纠偏队列已满");
+        }
+        return Map.of("success", true, "turnId", turnId, "mode", "steer");
+    }
+
+    /** 运行中追问排队（Pi followUp 语义）：本轮审稿发布完成后自动顺延执行。 */
+    @PostMapping("/turns/{turnId}/follow-up")
+    public Map<String, Object> followUpTurn(@PathVariable("turnId") String turnId,
+                                            @RequestBody Map<String, Object> body) {
+        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
+        if (scope == null || !scope.authenticated() || scope.userId() == null) {
+            return Map.of("success", false, "error", "未登录，无法排队追问");
+        }
+        String instruction = body != null && body.get("instruction") instanceof String s ? s.strip() : "";
+        if (instruction.isEmpty() || instruction.length() > maxQuestionLength) {
+            return Map.of("success", false, "error", "请输入有效的后续追问内容");
+        }
+        boolean accepted = turnControlChannel.enqueueFollowUp(turnId, scope.userId(), instruction);
+        if (!accepted) {
+            return Map.of("success", false, "error", "当前回合已结束、无权限或排队队列已满");
+        }
+        return Map.of("success", true, "turnId", turnId, "mode", "follow_up");
+    }
+
+    /** 脱敏导出指定回合完整 JSONL 轨迹（供线上点踩/审稿驳回一键沉淀为离线回归 Fixture）。 */
+    @GetMapping(value = "/turns/{turnId}/export", produces = "application/x-ndjson;charset=UTF-8")
+    public String exportTurnJsonl(@PathVariable("turnId") String turnId) {
+        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
+        if (scope == null || !scope.authenticated() || scope.userId() == null) {
+            return "";
+        }
+        return turnFeedbackExporter.exportTurnAsJsonl(turnId, scope.userId());
     }
 }

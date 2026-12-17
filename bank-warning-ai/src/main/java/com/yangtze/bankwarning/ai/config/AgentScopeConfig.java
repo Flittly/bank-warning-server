@@ -4,18 +4,22 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yangtze.bankwarning.ai.middleware.ReasoningTraceMiddleware;
 import com.yangtze.bankwarning.ai.service.BatchEmbeddingClient;
+import com.yangtze.bankwarning.ai.service.HarnessAgentFactory;
 import com.yangtze.bankwarning.ai.service.KnowledgeService;
 import com.yangtze.bankwarning.ai.service.NacosSkillRepositoryHolder;
 import com.yangtze.bankwarning.ai.service.PdfService;
 import com.yangtze.bankwarning.ai.service.RerankClient;
 import com.yangtze.bankwarning.ai.service.SkillVersionService;
 import com.yangtze.bankwarning.ai.service.TaskContextService;
+import com.yangtze.bankwarning.ai.service.ToolResultSpillStore;
 import com.yangtze.bankwarning.ai.service.VisualizationService;
 import com.yangtze.bankwarning.ai.service.WeatherService;
 import com.yangtze.bankwarning.ai.tool.KnowledgeQueryTool;
 import com.yangtze.bankwarning.ai.middleware.ChatUsageMiddleware;
 import com.yangtze.bankwarning.ai.tool.PdfTools;
+import com.yangtze.bankwarning.ai.tool.ReportPatchTools;
 import com.yangtze.bankwarning.ai.tool.RiskDataTools;
+import com.yangtze.bankwarning.ai.tool.SpillReadTools;
 import com.yangtze.bankwarning.ai.tool.TaskLookupTools;
 import com.yangtze.bankwarning.ai.tool.VisualizationTools;
 import com.yangtze.bankwarning.ai.tool.WeatherTools;
@@ -200,8 +204,8 @@ public class AgentScopeConfig {
     }
 
     @Bean
-    public RiskDataTools riskDataTools(JdbcTemplate jdbcTemplate) {
-        return new RiskDataTools(jdbcTemplate);
+    public RiskDataTools riskDataTools(JdbcTemplate jdbcTemplate, ToolResultSpillStore spillStore) {
+        return new RiskDataTools(jdbcTemplate, spillStore);
     }
 
     @Bean
@@ -217,8 +221,19 @@ public class AgentScopeConfig {
     }
 
     @Bean
-    public PdfTools pdfTools(PdfService pdfService) {
-        return new PdfTools(pdfService);
+    public PdfTools pdfTools(PdfService pdfService, ToolResultSpillStore spillStore) {
+        return new PdfTools(pdfService, spillStore);
+    }
+
+    @Bean
+    public SpillReadTools spillReadTools(ToolResultSpillStore spillStore) {
+        return new SpillReadTools(spillStore);
+    }
+
+    @Bean
+    public ReportPatchTools reportPatchTools(
+            @Value("${app.ai.visualization.output-dir:visualization/output}") String outputDir) {
+        return new ReportPatchTools(Path.of(outputDir, "reports"));
     }
 
     @Bean
@@ -246,7 +261,9 @@ public class AgentScopeConfig {
                                  WeatherTools weatherTools,
                                  PdfTools pdfTools,
                                  KnowledgeQueryTool knowledgeQueryTool,
-                                 TaskLookupTools taskLookupTools) {
+                                 TaskLookupTools taskLookupTools,
+                                 SpillReadTools spillReadTools,
+                                 ReportPatchTools reportPatchTools) {
         Toolkit toolkit = new Toolkit();
         toolkit.registerTool(riskDataTools);
         toolkit.registerTool(visualizationTools);
@@ -255,6 +272,10 @@ public class AgentScopeConfig {
         toolkit.registerTool(knowledgeQueryTool);
         // 必须注册：它是唯一能把任务名换成 task_id 的工具，缺了它模型只能编 id
         toolkit.registerTool(taskLookupTools);
+        // P1：大结果溢出按需读取工具（与 ToolResultSpillStore 配套）
+        toolkit.registerTool(spillReadTools);
+        // Phase 3：章节级局部报告编辑工具（Pi edit 原语 + 快照保护，替代破坏性全量覆写）
+        toolkit.registerTool(reportPatchTools);
         return toolkit;
     }
 
@@ -339,26 +360,9 @@ public class AgentScopeConfig {
     @Qualifier("chatAgent")
     public HarnessAgent chatAgent(Model deepseekModel, Toolkit reportToolkit,
                                   List<AgentSkillRepository> agentSkillRepositories,
-                                  @Qualifier("chatTraceMiddleware") ReasoningTraceMiddleware chatTraceMiddleware) {
+                                  HarnessAgentFactory agentFactory) {
         Path wsPath = Path.of(".agentscope", "workspace", "chat").toAbsolutePath();
-        return HarnessAgent.builder()
-                .name("ChatAgent")
-                .agentId("chat-agent")
-                .model(deepseekModel)
-                .workspace(wsPath)
-                .abstractFilesystem(new LocalFilesystem(wsPath))
-                .toolkit(reportToolkit)
-                .skillRepositories(agentSkillRepositories)
-                .middleware(chatTraceMiddleware)
-                .middleware(new ChatUsageMiddleware())
-                .maxIters(15)
-                .memory(MemoryConfig.builder()
-                        .flushTrigger(MemoryConfig.FlushTrigger.throttled(java.time.Duration.ofMinutes(5)))
-                        .sessionRetentionDays(36500)
-                        .build())
-                .disableFilesystemTools()
-                .disableShellTool()
-                .disableSubagents()
-                .build();
+        return agentFactory.createChatAgent(
+                "ChatAgent", "chat-agent", deepseekModel, reportToolkit, agentSkillRepositories, wsPath);
     }
 }

@@ -21,10 +21,18 @@ import java.util.stream.Collectors;
 public final class ChatEvidence {
     private static final Logger log = LoggerFactory.getLogger(ChatEvidence.class);
     private static final int LOOKUPS_PER_KIND = 3;
+    private static final int REVIEW_MAX_TOKENS = 1536;
     private static final String REPORT_SEPARATOR = "<!--REPORT-->";
     private static final Pattern CITATION = Pattern.compile("\\[([KR][0-9]+)]");
-    private static final Pattern CONCRETE = Pattern.compile(
-            "本次|本任务|该任务|这个任务|断面|岸段|该处|此处|附近|实测|监测结果|结果显示|已评为|判定为|等级|[高中低]风险|阈值|条文|规定|标准编号|\\d|[一二三四五]级");
+    /**
+     * 在 GENERAL（通识/平台介绍）且未触发工具查询的路径下，只有真正出现了「针对具体对象的断言或定量工程阈值」
+     * 才强制拉回证据审核；避免普通序号（1. 2. 3.）或自我介绍里提到「岸段/断面/风险」等领域名词被误抓强审。
+     */
+    private static final Pattern SPECIFIC_FACT_CLAIM = Pattern.compile(
+            "本次|本任务|该任务|这个任务|该断面|此断面|这条断面|本断面|该岸段|此岸段|这段岸|该处|此处|实测|监测结果|结果显示|已评为|判定为|阈值|条文|标准编号"
+                    + "|\\d+(?:\\.\\d+)?\\s*(?:m|米|km|千米|cm|mm|m3/s|m³/s|%|°|度)"
+                    + "|(?:风险等级|等级)\\s*(?:为|是|:|：)\\s*[0-9一二三四五]"
+                    + "|[0-9一二三四五]+\\s*级风险");
     private static final Pattern REQUIRES_CITATION = Pattern.compile(
             "(?:该|此|这|本)[^。！？\\n]{0,12}(?:断面|岸段|任务)[^。！？\\n]{0,30}(?:[高中低]风险|[0-9一二三四五]+\\s*级|实测[^。！？\\n]*[0-9])"
                     + "|(?:规范|标准|条文)[^。！？\\n]{0,35}(?:规定|要求|阈值)[^。！？\\n]{0,25}[0-9]");
@@ -101,13 +109,99 @@ public final class ChatEvidence {
         if (lookups.size() >= LOOKUPS_PER_KIND) {
             return "本轮该类查询已达上限。请给出可核实部分，并说明仍缺什么。";
         }
-        // Reserve the attempt before execution so an exception does not reset the budget.
+        // Reserve the attempt before execution so non-transient failures do not reset the budget;
+        // transient infrastructure errors (network/timeout/429) release the slot so callers can retry.
         lookups.put(key, "上次执行未能返回数据。");
-        String result = fetch.get();
+        String result;
+        try {
+            result = fetch.get();
+        } catch (RuntimeException e) {
+            if (HarnessErrorCategory.isTransient(e)) {
+                lookups.remove(key);
+                log.warn("[chat-rag] traceId={}, transient failure released lookup slot: kind={}, key={}, error={}",
+                        traceId, kind, key, e.getMessage());
+            }
+            throw e;
+        }
         lookups.put(key, result);
         log.info("[chat-rag] traceId={}, lookupKind={}, lookupNumber={}, registeredSources={}",
                 traceId, kind, lookups.size(), sources.size());
         return result;
+    }
+
+    /** 本轮是否已登记至少一条可引用证据（[R#] 或 [K#]）。 */
+    public synchronized boolean hasSources() {
+        return !sources.isEmpty();
+    }
+
+    /** 本轮某类查询是否仍有剩余配额（供自修复步决定能否针对缺口补查一次 RAG）。 */
+    public synchronized boolean hasRemainingBudget(Kind kind) {
+        Map<String, String> lookups = kind == Kind.K ? knowledgeLookups : sectionLookups;
+        return lookups.size() < LOOKUPS_PER_KIND;
+    }
+
+    /** 构造已登记证据的紧凑目录清单（供审稿自修复步对齐正确编号）。 */
+    public synchronized List<String> availableSourceSummaries() {
+        return sources.values().stream()
+                .map(s -> "[" + s.id() + "] " + s.label())
+                .toList();
+    }
+
+    /**
+     * 判定本次审稿未通过结果是否值得执行最多 1 次有界自修复（REPAIR_STEP）：
+     * <ul>
+     *   <li>{@code unknown-citation}：仅当本轮确实已获取真实证据（例如模型手误把 [R1] 写成 [R2]）才允许修；
+     *       若本轮零证据却凭空编造编号，直接 Fail-Closed 拒绝。</li>
+     *   <li>{@code insufficient-evidence}：当本轮已有证据但漏标引用，或审稿指出 {@code MISSING} 且知识查询仍有配额时允许修 1 次。</li>
+     * </ul>
+     */
+    public boolean canRepair(Review review) {
+        if (review == null || review.published()) {
+            return false;
+        }
+        if ("unknown-citation".equals(review.status())) {
+            return hasSources();
+        }
+        if ("insufficient-evidence".equals(review.status())) {
+            if (hasSources()) {
+                return true;
+            }
+            return "MISSING".equals(review.reasonCode()) && hasRemainingBudget(Kind.K);
+        }
+        return false;
+    }
+
+    /** 为最多 1 次的审稿自修复步生成结构化修正指令。 */
+    public String buildRepairPrompt(Review review, String failedDraft) {
+        List<String> available = availableSourceSummaries();
+        StringBuilder sb = new StringBuilder();
+        sb.append("【发布前证据审稿修正指令（仅此 1 次修正机会）】\n");
+        sb.append("上一版草稿未通过证据审核，原因状态：").append(review.status());
+        if (review.reasonCode() != null && !review.reasonCode().isBlank()) {
+            sb.append("（").append(review.reasonCode()).append("）");
+        }
+        sb.append("。\n");
+        if (review.invalidCitations() != null && !review.invalidCitations().isEmpty()) {
+            sb.append("草稿中存在非法/未登记的引用编号：").append(String.join(", ", review.invalidCitations()))
+                    .append("，必须全部删除或替换为下方真实存在的本轮编号。\n");
+        }
+        if (available.isEmpty()) {
+            sb.append("本轮当前无已登记证据：如问题需要规范口径且配额允许，请先调用 query_knowledge 补查；若仍无证据，请仅说明缺失项，严禁编造结论或引用编号。\n");
+        } else {
+            sb.append("本轮唯一合法可引用的证据清单如下（严禁使用清单之外的编号）：\n");
+            for (String item : available) {
+                sb.append("- ").append(item).append('\n');
+            }
+        }
+        sb.append("要求：\n")
+                .append("1. 对每一条涉及具体断面/岸段/任务指标、等级或规范阈值的结论，在其旁紧贴标注本轮真实编号 [R#] 或 [K#]；\n")
+                .append("2. 任何缺乏本轮证据支撑的断言必须删除，或明确标注「当前缺少对应证据，无法核实」；\n")
+                .append("3. 直接输出修正后的完整回答正文，不要提及“审稿”“修正”等内部流程词。\n\n");
+        if (failedDraft != null && !failedDraft.isBlank()) {
+            String clipped = failedDraft.length() > 3000 ? failedDraft.substring(0, 3000) + "…" : failedDraft;
+            sb.append("待修正的上一版草稿：\n").append(clipped);
+        }
+        return sb.toString();
     }
 
     public synchronized String knowledge(List<Document> docs) {
@@ -131,7 +225,12 @@ public final class ChatEvidence {
         return "[" + source.id() + "] " + source.label() + "\n" + source.text();
     }
 
-    public record Review(String text, String status, boolean reportReady) {
+    public record Review(String text, String status, boolean reportReady,
+                         String reasonCode, List<String> invalidCitations) {
+        public Review(String text, String status, boolean reportReady) {
+            this(text, status, reportReady, "", List.of());
+        }
+
         public boolean published() {
             return "published".equals(status) || "verified".equals(status) || "partial".equals(status);
         }
@@ -151,10 +250,14 @@ public final class ChatEvidence {
         }
         List<String> ids = citations(answer);
         if (!byId.keySet().containsAll(ids)) {
-            return Mono.just(result("unknown-citation", "回答引用了本轮无法核对的来源，请重新提问以获取有效引用。"));
+            List<String> invalid = ids.stream().filter(id -> !byId.containsKey(id)).toList();
+            return Mono.just(result("unknown-citation",
+                    "回答引用了本轮无法核对的来源，请重新提问以获取有效引用。",
+                    "UNKNOWN_CITATION", invalid));
         }
         if (general && !attempted && byId.isEmpty() && !answer.contains(REPORT_SEPARATOR)
-                && !CONCRETE.matcher(answer).find()) {
+                && !REQUIRES_CITATION.matcher(answer).find()
+                && !SPECIFIC_FACT_CLAIM.matcher(answer).find()) {
             return Mono.just(result("published", answer));
         }
         List<Map<String, Object>> lines = new java.util.ArrayList<>();
@@ -163,21 +266,26 @@ public final class ChatEvidence {
             lines.add(Map.of("line", index + 1, "text", original.get(index)));
         }
         return policy.decide(model, REVIEW_PROMPT, Map.of("request", prompt, "evidence", byId.values(),
-                        "answerLines", lines), turn, 512, Duration.ofSeconds(45))
+                        "answerLines", lines), turn, REVIEW_MAX_TOKENS, Duration.ofSeconds(45))
                 .map(verdict -> release(verdict, answer, original, ids, byId))
-                .onErrorResume(error -> error instanceof ChatBudget.Rejected ? Mono.error(error)
-                        : Mono.just(result("review-unavailable", UNAVAILABLE)));
+                .onErrorResume(error -> {
+                    if (error instanceof ChatBudget.Rejected) return Mono.error(error);
+                    log.warn("[chat-rag] traceId={}, review call failed: {}: {}",
+                            traceId, error.getClass().getSimpleName(), error.getMessage());
+                    return Mono.just(result("review-unavailable", UNAVAILABLE));
+                });
     }
 
     private Review release(JsonNode verdict, String answer, List<String> lines, List<String> ids, Map<String, Source> byId) {
         return switch (verdict.path("status").asText()) {
             case "CLEAR" -> !ids.isEmpty() ? result("review-invalid", UNAVAILABLE)
-                    : REQUIRES_CITATION.matcher(answer).find() ? result("insufficient-evidence", INSUFFICIENT)
+                    : REQUIRES_CITATION.matcher(answer).find() ? result("insufficient-evidence", INSUFFICIENT, "MISSING", List.of())
                     : verified(answer, answer);
-            case "PASS" -> ids.isEmpty() ? result("insufficient-evidence", INSUFFICIENT)
+            case "PASS" -> ids.isEmpty() ? result("insufficient-evidence", INSUFFICIENT, "MISSING", List.of())
                     : verified(answer, withSources(answer, byId));
             case "PARTIAL" -> partial(verdict.path("approvedLines"), lines, byId, missingReason(verdict));
-            case "FAIL" -> result("insufficient-evidence", missingReason(verdict));
+            case "FAIL" -> result("insufficient-evidence", missingReason(verdict),
+                    verdict.path("reason").asText("MISSING"), List.of());
             default -> result("review-invalid", UNAVAILABLE);
         };
     }
@@ -185,13 +293,21 @@ public final class ChatEvidence {
     private Review partial(JsonNode approved, List<String> lines, Map<String, Source> byId, String reason) {
         if (!approved.isArray() || approved.isEmpty()) return result("review-invalid", UNAVAILABLE);
         TreeSet<Integer> indices = new TreeSet<>();
+        boolean hasCitedLine = false;
         for (JsonNode index : approved) {
             int value = index.asInt();
             if (!index.isIntegralNumber() || value < 1 || value > lines.size()) return result("review-invalid", UNAVAILABLE);
             String line = lines.get(value - 1);
-            if (line.contains(REPORT_SEPARATOR) || citations(line).isEmpty()) return result("review-invalid", UNAVAILABLE);
-            indices.add(value - 1);
+            if (line.contains(REPORT_SEPARATOR)) return result("review-invalid", UNAVAILABLE);
+            if (!citations(line).isEmpty()) {
+                hasCitedLine = true;
+                indices.add(value - 1);
+            } else if (!REQUIRES_CITATION.matcher(line).find() && !SPECIFIC_FACT_CLAIM.matcher(line).find()) {
+                // 允许保留不含具体业务断言的结构性标题/过渡行，避免因标题未标引用把整轮回答误杀为 review-invalid
+                indices.add(value - 1);
+            }
         }
+        if (!hasCitedLine || indices.isEmpty()) return result("review-invalid", UNAVAILABLE);
         String supported = indices.stream().map(lines::get).collect(Collectors.joining("\n\n"));
         return result("partial", withSourceList(supported + "\n\n其余结论未发布。 " + reason, byId));
     }
@@ -230,7 +346,13 @@ public final class ChatEvidence {
     }
 
     private Review result(String status, String text) {
+        return result(status, text, "", List.of());
+    }
+
+    private Review result(String status, String text, String reasonCode, List<String> invalidCitations) {
         log.info("[chat-rag] traceId={}, review={}", traceId, status);
-        return new Review(text, status, false);
+        return new Review(text, status, false,
+                reasonCode == null ? "" : reasonCode,
+                invalidCitations == null ? List.of() : invalidCitations);
     }
 }

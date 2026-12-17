@@ -4,6 +4,9 @@ import com.yangtze.bankwarning.ai.domain.po.AiChatMessagePO;
 import com.yangtze.bankwarning.ai.domain.po.AiChatSessionPO;
 import com.yangtze.bankwarning.ai.service.AiChatMessageService;
 import com.yangtze.bankwarning.ai.service.AiChatSessionService;
+import com.yangtze.bankwarning.ai.store.ChatSessionNodeStore;
+import com.yangtze.bankwarning.security.security.SecurityUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.LinkedHashMap;
@@ -17,10 +20,19 @@ public class AiChatController {
 
     private final AiChatSessionService sessionService;
     private final AiChatMessageService messageService;
+    private final ChatSessionNodeStore sessionNodeStore;
 
     public AiChatController(AiChatSessionService sessionService, AiChatMessageService messageService) {
+        this(sessionService, messageService, null);
+    }
+
+    @Autowired
+    public AiChatController(AiChatSessionService sessionService,
+                            AiChatMessageService messageService,
+                            @Autowired(required = false) ChatSessionNodeStore sessionNodeStore) {
         this.sessionService = sessionService;
         this.messageService = messageService;
+        this.sessionNodeStore = sessionNodeStore;
     }
 
     @GetMapping("/sessions")
@@ -76,11 +88,19 @@ public class AiChatController {
     public Map<String, Object> updateMessageFeedback(@PathVariable("id") Long id,
                                                      @RequestBody Map<String, Object> body) {
         String feedback = body.get("feedback") != null ? String.valueOf(body.get("feedback")) : null;
+        String turnId = body.get("turnId") instanceof String t ? t : null;
         boolean updated = messageService.updateFeedback(id, feedback);
+        String normalized = (feedback == null || feedback.isBlank()) ? null : feedback.trim().toLowerCase();
+        if (sessionNodeStore != null && turnId != null && !turnId.isBlank()) {
+            Long userId = SecurityUtils.getCurrentUserId();
+            if (userId != null) {
+                sessionNodeStore.updateFeedbackByTurn(turnId, normalized, userId);
+            }
+        }
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("success", updated);
         res.put("id", id);
-        res.put("feedback", (feedback == null || feedback.isBlank()) ? null : feedback.trim().toLowerCase());
+        res.put("feedback", normalized);
         return res;
     }
 

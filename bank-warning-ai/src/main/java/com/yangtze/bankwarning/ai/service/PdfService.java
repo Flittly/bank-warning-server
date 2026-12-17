@@ -281,15 +281,17 @@ public class PdfService {
         File fromCache = resolveWithinCache(skill, scriptName);
         if(fromCache != null && fromCache.exists()) return fromCache;
 
-        // 2. Fallback: classpath 老目录（兼容本地 pdf skill 没经过物化的情况）
-        File fromFallback = resolveWithin(fallbackScriptsDir, scriptName);
-        if(fromFallback != null && fromFallback.exists()) return fromFallback;
+        // 2 & 3. 历史 pdf 目录回退仅限 skill == "pdf"：
+        // 严禁非 pdf skill（如 word）跨 skill 回退到 pdf/scripts，防止「按 A 的权限裁决、跑 B 的代码」。
+        if ("pdf".equalsIgnoreCase(skill)) {
+            File fromFallback = resolveWithin(fallbackScriptsDir, scriptName);
+            if(fromFallback != null && fromFallback.exists()) return fromFallback;
 
-        // 3. Fallback: user.dir/src/main/resources/skills/pdf/scripts/
-        File fromUserDir = resolveWithin(
-                new File(System.getProperty("user.dir"), "src/main/resources/skills/pdf/scripts").getAbsolutePath(),
-                scriptName);
-        if(fromUserDir != null && fromUserDir.exists()) return fromUserDir;
+            File fromUserDir = resolveWithin(
+                    new File(System.getProperty("user.dir"), "src/main/resources/skills/pdf/scripts").getAbsolutePath(),
+                    scriptName);
+            if(fromUserDir != null && fromUserDir.exists()) return fromUserDir;
+        }
 
         return null;
     }

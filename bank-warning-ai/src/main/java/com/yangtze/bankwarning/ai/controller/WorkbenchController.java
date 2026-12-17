@@ -4,12 +4,14 @@ import com.yangtze.bankwarning.ai.dto.WorkbenchRunRequest;
 import com.yangtze.bankwarning.ai.workflow.WorkbenchOrchestratorService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
 
 @RestController
 @RequestMapping("/v0/bank/ai/workbench")
+@ConditionalOnProperty(name = "app.ai.workbench.enabled", havingValue = "true", matchIfMissing = false)
 public class WorkbenchController {
 
     private static final Logger log = LoggerFactory.getLogger(WorkbenchController.class);

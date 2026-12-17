@@ -2,30 +2,42 @@ package com.yangtze.bankwarning.ai.workflow;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.yangtze.bankwarning.ai.context.AiCaller;
 import com.yangtze.bankwarning.ai.domain.po.WorkbenchConfigPO;
 import com.yangtze.bankwarning.ai.dto.WorkbenchRunRequest;
 import com.yangtze.bankwarning.ai.mapper.WorkbenchConfigMapper;
+import com.yangtze.bankwarning.ai.security.SkillPathGuard;
+import com.yangtze.bankwarning.ai.service.ChatBudget;
+import com.yangtze.bankwarning.ai.service.HarnessAgentFactory;
+import com.yangtze.bankwarning.ai.store.TurnEvent;
+import com.yangtze.bankwarning.ai.store.TurnEventStore;
 import com.yangtze.bankwarning.security.security.SecurityUtils;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.UserMessage;
 import io.agentscope.core.model.Model;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.harness.agent.HarnessAgent;
-import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
-import io.agentscope.harness.agent.memory.MemoryConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.*;
 import java.util.stream.Collectors;
 
 @Service
+@ConditionalOnProperty(name = "app.ai.workbench.enabled", havingValue = "true", matchIfMissing = false)
 public class WorkbenchOrchestratorService {
 
     private static final Logger log = LoggerFactory.getLogger(WorkbenchOrchestratorService.class);
+    private static final Duration RUN_TIMEOUT = Duration.ofMinutes(10);
 
     private final Model model;
     private final Toolkit toolkit;
@@ -33,6 +45,15 @@ public class WorkbenchOrchestratorService {
     private final WorkbenchConfigMapper configMapper;
     private final ObjectMapper objectMapper;
     private final Path baseWorkspace;
+
+    @Autowired(required = false)
+    private HarnessAgentFactory agentFactory;
+
+    @Autowired(required = false)
+    private ChatBudget chatBudget;
+
+    @Autowired(required = false)
+    private TurnEventStore turnEventStore;
 
     public WorkbenchOrchestratorService(
             Model deepseekModel,
@@ -88,22 +109,88 @@ public class WorkbenchOrchestratorService {
 
     public Map<String, Object> run(WorkbenchRunRequest request) {
         String runId = UUID.randomUUID().toString().substring(0, 8);
-        log.info("[workbench] run {} started, agents={}, tasks={}", runId, request.agents().size(), request.tasks().size());
+        SecurityUtils.DataScope scope = SecurityUtils.getDataScope();
+        AiCaller caller = AiCaller.of(scope);
+        if (!caller.isAuthenticated()) {
+            return Map.of("success", false, "error", AiCaller.ANONYMOUS_MESSAGE);
+        }
+        Path runWorkspace = baseWorkspace.resolve("runs").resolve("run-" + runId).toAbsolutePath().normalize();
+        long startedAtMs = System.currentTimeMillis();
+        log.info("[workbench] run {} started, userId={}, agents={}, tasks={}",
+                runId, caller.userId(), request.agents().size(), request.tasks().size());
+
+        ChatBudget.Turn budgetTurn = null;
+        TurnEventStore.TurnEventCollector events = turnEventStore != null
+                ? turnEventStore.newCollector("workbench-" + runId, "workbench-" + runId, caller.userId())
+                : null;
+        if (events != null) {
+            events.emit(TurnEvent.Type.TURN_START, Map.of(
+                    "track", "workbench",
+                    "runId", runId,
+                    "agents", request.agents().size(),
+                    "tasks", request.tasks().size()));
+        }
 
         try {
-            writeSubagentDefinitions(request);
-            HarnessAgent orchestrator = buildOrchestrator(request);
+            if (chatBudget != null) {
+                budgetTurn = chatBudget.open(caller.userId());
+            }
+            writeSubagentDefinitions(request, runWorkspace);
+            HarnessAgent orchestrator = buildOrchestrator(request, runWorkspace);
             String fullPrompt = buildPrompt(request);
-            var result = orchestrator.call(fullPrompt).block();
+            RuntimeContext.Builder ctxBuilder = RuntimeContext.builder()
+                    .sessionId("workbench-" + runId)
+                    .userId(caller.userId() == null ? null : String.valueOf(caller.userId()))
+                    .put(AiCaller.class, caller);
+            if (budgetTurn != null) {
+                ctxBuilder.put(ChatBudget.Turn.class, budgetTurn);
+            }
+            if (events != null) {
+                ctxBuilder.put(TurnEventStore.TurnEventCollector.class, events);
+            }
+            var result = orchestrator.call(List.<Msg>of(new UserMessage("user", fullPrompt)), ctxBuilder.build())
+                    .timeout(RUN_TIMEOUT)
+                    .block();
 
+            String output = result != null ? result.getTextContent() : "";
+            if (events != null) {
+                events.emit(TurnEvent.Type.TURN_END, Map.of(
+                        "track", "workbench",
+                        "runId", runId,
+                        "status", "FINISHED",
+                        "elapsedMs", Math.max(0L, System.currentTimeMillis() - startedAtMs),
+                        "outputLength", output.length()));
+            }
             Map<String, Object> response = new LinkedHashMap<>();
             response.put("success", true);
             response.put("runId", runId);
-            response.put("output", result != null ? result.getTextContent() : "");
+            response.put("output", output);
             return response;
+        } catch (ChatBudget.Rejected rejected) {
+            if (events != null) {
+                events.emit(TurnEvent.Type.TURN_END, Map.of(
+                        "track", "workbench",
+                        "runId", runId,
+                        "status", rejected.code(),
+                        "error", rejected.getMessage()));
+            }
+            return Map.of("success", false, "status", rejected.code(), "error", rejected.getMessage());
         } catch (Exception e) {
             log.error("[workbench] run {} failed", runId, e);
-            return Map.of("success", false, "error", e.getMessage());
+            if (events != null) {
+                events.emit(TurnEvent.Type.TURN_END, Map.of(
+                        "track", "workbench",
+                        "runId", runId,
+                        "status", "FAILED",
+                        "elapsedMs", Math.max(0L, System.currentTimeMillis() - startedAtMs),
+                        "error", String.valueOf(e.getMessage())));
+            }
+            return Map.of("success", false, "error", String.valueOf(e.getMessage()));
+        } finally {
+            if (budgetTurn != null) {
+                budgetTurn.close();
+            }
+            cleanupQuietly(runWorkspace);
         }
     }
 
@@ -120,50 +207,59 @@ public class WorkbenchOrchestratorService {
         }
     }
 
-    private void writeSubagentDefinitions(WorkbenchRunRequest request) throws IOException {
-        Path subagentsDir = baseWorkspace.resolve("subagents");
+    private void writeSubagentDefinitions(WorkbenchRunRequest request, Path runWorkspace) throws IOException {
+        Path subagentsDir = runWorkspace.resolve("subagents").toAbsolutePath().normalize();
         Files.createDirectories(subagentsDir);
 
         for (var agent : request.agents()) {
             if ("chief".equals(agent.id())) continue;
+            if (agent.name() == null || agent.name().isBlank()) continue;
+
+            String safeName = agent.name().strip();
+            if (safeName.contains("/") || safeName.contains("\\") || safeName.contains(":")
+                    || safeName.equals(".") || safeName.equals("..")) {
+                throw new IllegalArgumentException("非法的子智能体名称: " + safeName);
+            }
 
             StringBuilder md = new StringBuilder();
             md.append("---\n");
-            md.append("description: ").append(agent.desc() != null ? agent.desc() : agent.name() + "专用智能体").append("\n");
+            md.append("description: ").append(agent.desc() != null ? agent.desc() : safeName + "专用智能体").append("\n");
             md.append("workspace:\n  mode: shared\n");
             if (agent.skills() != null && !agent.skills().isEmpty()) {
                 md.append("skills: [").append(String.join(", ", agent.skills())).append("]\n");
             }
             md.append("---\n");
-            md.append("你是").append(agent.name()).append("，请根据总工程师的指派完成任务。\n");
+            md.append("你是").append(safeName).append("，请根据总工程师的指派完成任务。\n");
             if (agent.desc() != null && !agent.desc().isBlank()) {
                 md.append("\n职能说明：").append(agent.desc()).append("\n");
             }
 
-            Path mdFile = subagentsDir.resolve(agent.name() + ".md");
+            Path mdFile = SkillPathGuard.safeResolve(subagentsDir, safeName + ".md");
             Files.writeString(mdFile, md.toString());
             log.info("[workbench] wrote subagent spec: {}", mdFile);
         }
     }
 
-    private HarnessAgent buildOrchestrator(WorkbenchRunRequest request) {
-        Path wsPath = baseWorkspace.resolve("runs").resolve(UUID.randomUUID().toString().substring(0, 8));
-        var builder = HarnessAgent.builder()
-                .name("总工程师")
-                .model(model)
-                .workspace(wsPath)
-                .abstractFilesystem(new LocalFilesystem(wsPath))
-                .toolkit(toolkit)
-                .skillRepositories(skillRepos)
-                .maxIters(20)
-                .memory(MemoryConfig.builder()
-                        .flushTrigger(MemoryConfig.FlushTrigger.throttled(java.time.Duration.ofMinutes(5)))
-                        .sessionRetentionDays(7)
-                        .build())
-                .disableFilesystemTools()
-                .disableShellTool();
+    private HarnessAgent buildOrchestrator(WorkbenchRunRequest request, Path wsPath) {
+        HarnessAgentFactory factory = agentFactory != null
+                ? agentFactory
+                : new HarnessAgentFactory(null, null, List.of());
+        return factory.createWorkbenchOrchestrator(model, toolkit, skillRepos, wsPath);
+    }
 
-        return builder.build();
+    private void cleanupQuietly(Path dir) {
+        if (dir == null || !Files.exists(dir)) return;
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException e) {
+                    log.debug("[workbench] 清理临时目录文件失败: {} ({})", p, e.getMessage());
+                }
+            });
+        } catch (IOException e) {
+            log.debug("[workbench] 清理临时工作目录失败: {} ({})", dir, e.getMessage());
+        }
     }
 
     private String buildPrompt(WorkbenchRunRequest request) {

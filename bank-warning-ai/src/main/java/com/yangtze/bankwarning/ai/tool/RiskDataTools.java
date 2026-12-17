@@ -2,6 +2,7 @@ package com.yangtze.bankwarning.ai.tool;
 
 import com.yangtze.bankwarning.ai.context.AiCaller;
 import com.yangtze.bankwarning.ai.service.ChatEvidence;
+import com.yangtze.bankwarning.ai.service.ToolResultSpillStore;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import org.slf4j.Logger;
@@ -19,9 +20,15 @@ public class RiskDataTools {
 
     private static final Logger log = LoggerFactory.getLogger(RiskDataTools.class);
     private final JdbcTemplate jdbcTemplate;
+    private final ToolResultSpillStore spillStore;
 
     public RiskDataTools(JdbcTemplate jdbcTemplate) {
+        this(jdbcTemplate, null);
+    }
+
+    public RiskDataTools(JdbcTemplate jdbcTemplate, ToolResultSpillStore spillStore) {
         this.jdbcTemplate = jdbcTemplate;
+        this.spillStore = spillStore;
     }
 
     /**
@@ -48,7 +55,10 @@ public class RiskDataTools {
         }
 
         Supplier<String> query = () -> renderTask(taskId, null, who, evidence);
-        return evidence == null ? query.get() : evidence.lookup(ChatEvidence.Kind.R, "task:" + taskId, query);
+        String rendered = evidence == null ? query.get() : evidence.lookup(ChatEvidence.Kind.R, "task:" + taskId, query);
+        return spillStore == null
+                ? rendered
+                : spillStore.spillIfNeeded("query_risk_data:" + taskId, rendered, who);
     }
 
     @Tool(name = "query_bank_evidence", description = "按已确认的任务 ID 和岸段 ID 查询该岸段内断面的存储风险结果及等级统计。")
@@ -65,8 +75,11 @@ public class RiskDataTools {
         String task = taskId.strip();
         String bank = bankId.strip();
         Supplier<String> query = () -> renderTask(task, bank, who, evidence);
-        return evidence == null ? query.get()
+        String rendered = evidence == null ? query.get()
                 : evidence.lookup(ChatEvidence.Kind.R, "bank:" + task + "\u0000" + bank, query);
+        return spillStore == null
+                ? rendered
+                : spillStore.spillIfNeeded("query_bank_evidence:" + task + "/" + bank, rendered, who);
     }
 
     @Tool(name = "query_section_evidence", description = "按真实任务 ID 和断面 ID 查一个断面的存储风险等级、原始指标字段和结果沿用或人工编辑状态。")
@@ -108,6 +121,56 @@ public class RiskDataTools {
                     .collect(Collectors.joining("\n\n"));
         });
     }
+
+    /**
+     * 强类型能力直调入口（Capability Seam）：供确定性工作流（如 {@code ReportWorkflowService} Step 1）直接消费，
+     * 复用同一份 SQL 与 {@link AiCaller} 归属校验，避免经过 LLM 转述和文本正则解析，且不触发 Spill 截断。
+     */
+    public TaskSectionsSnapshot queryTaskSectionsDirect(String taskId, AiCaller caller) {
+        AiCaller who = AiCaller.orAnonymous(caller);
+        if (!who.isAuthenticated()) {
+            return new TaskSectionsSnapshot(false, AiCaller.ANONYMOUS_MESSAGE, List.of());
+        }
+        List<Map<String, Object>> rows = loadRows(taskId, null, List.of(), who);
+        if (rows.isEmpty()) {
+            return new TaskSectionsSnapshot(false,
+                    AiCaller.NOT_FOUND_MESSAGE + "（task_id: " + taskId + "）",
+                    List.of());
+        }
+        int[] counts = new int[3];
+        List<SectionRecord> records = new ArrayList<>(rows.size());
+        StringBuilder details = new StringBuilder();
+        for (int i = 0; i < rows.size(); i++) {
+            Map<String, Object> row = rows.get(i);
+            int level = riskLevel(row);
+            if (level >= 4) counts[0]++;
+            else if (level >= 2) counts[1]++;
+            else counts[2]++;
+
+            String name = String.valueOf(row.getOrDefault("section_name", "未知"));
+            String rawId = sectionIdText(row);
+            String sectionId = "未知".equals(rawId) ? null : rawId;
+            String bankName = String.valueOf(row.getOrDefault("bank_name", ""));
+            String riskValue = String.valueOf(row.getOrDefault("risk_value", "无"));
+            Double lng = row.get("start_lng") instanceof Number n ? n.doubleValue() : null;
+            Double lat = row.get("start_lat") instanceof Number n ? n.doubleValue() : null;
+            records.add(new SectionRecord(name, sectionId, bankName, level, riskValue, lng, lat));
+
+            if (i > 0) details.append('\n');
+            details.append(sectionLine(row, level));
+        }
+        String formatted = String.format(
+                "任务 %s 的风险评估结果（共 %d 个断面）：\n高风险：%d 个 | 中风险：%d 个 | 低风险：%d 个\n\n详细数据：\n%s",
+                taskId, rows.size(), counts[0], counts[1], counts[2], details);
+        return new TaskSectionsSnapshot(true, formatted, records);
+    }
+
+    /** 确定性直调返回的结构化断面行。 */
+    public record SectionRecord(String name, String sectionId, String bankName,
+                                int level, String riskValue, Double lng, Double lat) {}
+
+    /** 确定性直调返回的完整快照（结构化列表 + 人类/LLM 可读摘要文本）。 */
+    public record TaskSectionsSnapshot(boolean found, String formattedText, List<SectionRecord> sections) {}
 
     private record SectionKey(String taskId, String sectionId) {}
 

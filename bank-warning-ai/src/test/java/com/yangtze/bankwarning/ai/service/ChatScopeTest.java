@@ -22,7 +22,13 @@ class ChatScopeTest {
     @Test
     void onlyStandaloneGreetingsOrCapabilityQuestionsUseFixedReplies() {
         assertNotNull(scope.directReply("你好！"));
+        assertNotNull(scope.directReply("你好呀！"));
         assertNotNull(scope.directReply("你可以干什么？"));
+        assertNotNull(scope.directReply("你好，请问你是谁？"));
+        assertNotNull(scope.directReply("你好呀，请问你是谁呢？"));
+        assertNotNull(scope.directReply("谢谢啦~"));
+        assertNotNull(scope.directReply("您好，你能帮我做什么？"));
+        assertNull(scope.directReply("你好呀，请查这条断面的风险等级"));
         assertNull(scope.directReply("你好，请查这条断面的风险等级"));
         verifyNoInteractions(policy);
     }

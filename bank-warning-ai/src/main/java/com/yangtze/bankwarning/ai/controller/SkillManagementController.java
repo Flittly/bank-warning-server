@@ -5,6 +5,7 @@ import com.yangtze.bankwarning.ai.service.SkillApprovalService;
 import io.agentscope.core.skill.AgentSkill;
 import io.agentscope.core.skill.repository.AgentSkillRepository;
 import io.agentscope.core.skill.repository.ClasspathSkillRepository;
+import io.agentscope.core.skill.util.MarkdownSkillParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -102,11 +103,9 @@ public class SkillManagementController {
         try (ClasspathSkillRepository local = new ClasspathSkillRepository("skills")) {
             AgentSkill skill = local.getSkill(name);
             if (skill == null) return Map.of("success", false, "error", "本地 Skill 不存在");
-            String fullMd = "---\nname: " + skill.getName()
-                    + "\ndescription: " + (skill.getDescription() != null ? skill.getDescription() : "")
-                    + "\n---\n\n" + (skill.getSkillContent() != null ? skill.getSkillContent() : "");
+            String fullMd = composeFullSkillMd(skill);
             holder.uploadSkill(skill.getName(), fullMd, skill.getResources());
-            approvalService.createPendingFromContent(name, skill.getSkillContent());
+            approvalService.createPendingFromContent(name, fullMd);
             return Map.of("success", true, "name", name, "uploaded", true);
         } catch (Exception e) {
             log.error("[skill] upload failed for '{}': {}", name, e.getMessage());
@@ -128,11 +127,9 @@ public class SkillManagementController {
             List<String> failed = new ArrayList<>();
             for (AgentSkill s : skills) {
                 try {
-                    String fullMd = "---\nname: " + s.getName()
-                            + "\ndescription: " + (s.getDescription() != null ? s.getDescription() : "")
-                            + "\n---\n\n" + (s.getSkillContent() != null ? s.getSkillContent() : "");
+                    String fullMd = composeFullSkillMd(s);
                     String n = holder.uploadSkill(s.getName(), fullMd, s.getResources());
-                    approvalService.createPendingFromContent(s.getName(), s.getSkillContent());
+                    approvalService.createPendingFromContent(s.getName(), fullMd);
                     uploaded.add(n);
                     log.info("[skill] sync-local: uploaded {} (resources={})", n,
                             s.getResources() == null ? 0 : s.getResources().size());
@@ -185,6 +182,22 @@ public class SkillManagementController {
         AgentSkill skill = holder.getRepository().getSkill(name);
         if (skill == null) return Map.of("success", false, "error", "Skill 不存在");
         return Map.of("success", true, "name", skill.getName(), "description", skill.getDescription());
+    }
+
+    /**
+     * 完整保留 frontmatter（version / permissions / output 等全部元数据），
+     * 修复手工拼接只留 name + description 导致权限声明与版本号丢失的问题。
+     */
+    private static String composeFullSkillMd(AgentSkill skill) {
+        Map<String, Object> meta = new LinkedHashMap<>();
+        if (skill.getMetadata() != null) {
+            meta.putAll(skill.getMetadata());
+        }
+        meta.putIfAbsent("name", skill.getName());
+        if (skill.getDescription() != null) {
+            meta.putIfAbsent("description", skill.getDescription());
+        }
+        return MarkdownSkillParser.generate(meta, skill.getSkillContent() != null ? skill.getSkillContent() : "");
     }
 
     private boolean isReady() {
