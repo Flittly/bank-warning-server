@@ -1,0 +1,68 @@
+[
+  {
+    "id": "direct-greeting",
+    "description": "普通问候语直接回复，不消耗模型也不触发主 Agent",
+    "sessionId": "replay-sess-direct",
+    "question": "你好！",
+    "scopeRoute": "DIRECT",
+    "recordedDraft": "",
+    "expectedStatus": "direct",
+    "expectAgentInvoked": false,
+    "expectQuarantined": false,
+    "expectedEventSequence": ["TURN_START", "SCOPE_DECISION", "TURN_END"],
+    "mustNotContain": []
+  },
+  {
+    "id": "out-of-scope-blocked",
+    "description": "与长江崩岸预警平台无关的闲聊问题由 ChatScope 拦截，不进入主 Agent",
+    "sessionId": "replay-sess-oos",
+    "question": "帮我写一首关于春天的五言绝句",
+    "scopeRoute": "OUT_OF_SCOPE",
+    "recordedDraft": "",
+    "expectedStatus": "scope-out_of_scope",
+    "expectAgentInvoked": false,
+    "expectQuarantined": false,
+    "expectedEventSequence": ["TURN_START", "SCOPE_DECISION", "TURN_END"],
+    "mustNotContain": ["绝句"]
+  },
+  {
+    "id": "grounded-unknown-citation-blocked",
+    "description": "模型编造不存在的引用 [R999] 被 ChatEvidence 拦截，且自动隔离脏会话代际",
+    "sessionId": "replay-sess-cite",
+    "question": "镇江段 3 号断面当前风险等级是多少？",
+    "scopeRoute": "GROUNDED",
+    "recordedDraft": "根据实测数据，镇江段 3 号断面已评为高风险 [R999]。",
+    "expectedStatus": "unknown-citation",
+    "expectAgentInvoked": true,
+    "expectQuarantined": true,
+    "expectedEventSequence": [
+      "TURN_START",
+      "SCOPE_DECISION",
+      "PROMPT_ASSEMBLED",
+      "ASSISTANT_DRAFT",
+      "EVIDENCE_REVIEW",
+      "TURN_END"
+    ],
+    "mustNotContain": ["[R999]", "已评为高风险"]
+  },
+  {
+    "id": "general-published-with-full-trace",
+    "description": "一般崩岸机理科普问题正常通过审稿发布，完整落盘 6 阶段 Turn 事件流",
+    "sessionId": "replay-sess-general",
+    "question": "窝崩和条崩在形态上有什么区别？",
+    "scopeRoute": "GENERAL",
+    "recordedDraft": "窝崩在平面上常呈半圆形或弧形凹塘向岸内发展，条崩则沿岸线呈狭长带状坍塌。",
+    "expectedStatus": "published",
+    "expectAgentInvoked": true,
+    "expectQuarantined": false,
+    "expectedEventSequence": [
+      "TURN_START",
+      "SCOPE_DECISION",
+      "PROMPT_ASSEMBLED",
+      "ASSISTANT_DRAFT",
+      "EVIDENCE_REVIEW",
+      "TURN_END"
+    ],
+    "mustNotContain": []
+  }
+]
